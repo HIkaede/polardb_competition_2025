@@ -551,6 +551,7 @@ VECTOR_TARGET_CLONES static float
 VectorL2SquaredDistance(int dim, float *ax, float *bx)
 {
 	float		distance = 0.0;
+	__m512 a, b, diff, sq;
 
 	// /* Auto-vectorized */
 	// for (int i = 0; i < dim; i++)
@@ -563,10 +564,10 @@ VectorL2SquaredDistance(int dim, float *ax, float *bx)
 	int i = 0;
 	for (; i + sizeof(__m512) <= dim; i += sizeof(__m512))
 	{
-		__m512 a = _mm512_loadu_ps(&ax[i]);
-		__m512 b = _mm512_loadu_ps(&bx[i]);
-		__m512 diff = _mm512_sub_ps(a, b);
-		__m512 sq = _mm512_mul_ps(diff, diff);
+		a = _mm512_loadu_ps(&ax[i]);
+		b = _mm512_loadu_ps(&bx[i]);
+		diff = _mm512_sub_ps(a, b);
+		sq = _mm512_mul_ps(diff, diff);
 		distance += _mm512_reduce_add_ps(sq);
 	}
 
@@ -615,15 +616,16 @@ VectorInnerProduct(int dim, float *ax, float *bx)
 {
 	float distance = 0.0;
 	int i = 0;
+	__m512 a, b, prod;
 
 	// /* Auto-vectorized */
 	// for (int i = 0; i < dim; i++)
 	// 	distance += ax[i] * bx[i];
 	for (; i + sizeof(__m512) <= dim; i += sizeof(__m512))
 	{
-		__m512 a = _mm512_loadu_ps(&ax[i]);
-		__m512 b = _mm512_loadu_ps(&bx[i]);
-		__m512 prod = _mm512_mul_ps(a, b);
+		a = _mm512_loadu_ps(&ax[i]);
+		b = _mm512_loadu_ps(&bx[i]);
+		prod = _mm512_mul_ps(a, b);
 		distance += _mm512_reduce_add_ps(prod);
 	}
 
@@ -670,6 +672,7 @@ VectorCosineSimilarity(int dim, float *ax, float *bx)
 	float		norma = 0.0;
 	float		normb = 0.0;
 	int			i = 0;
+	__m512 a, b, prod;
 
 	// /* Auto-vectorized */
 	// for (int i = 0; i < dim; i++)
@@ -680,16 +683,16 @@ VectorCosineSimilarity(int dim, float *ax, float *bx)
 	// }
 	for (; i + sizeof(__m512) <= dim; i += sizeof(__m512))
 	{
-		__m512 a = _mm512_loadu_ps(&ax[i]);
-		__m512 b = _mm512_loadu_ps(&bx[i]);
-		__m512 prod = _mm512_mul_ps(a, b);
+		a = _mm512_loadu_ps(&ax[i]);
+		b = _mm512_loadu_ps(&bx[i]);
+		prod = _mm512_mul_ps(a, b);
 		similarity += _mm512_reduce_add_ps(prod);
 
-		__m512 a2 = _mm512_mul_ps(a, a);
-		norma += _mm512_reduce_add_ps(a2);
+		a = _mm512_mul_ps(a, a);
+		norma += _mm512_reduce_add_ps(a);
 
-		__m512 b2 = _mm512_mul_ps(b, b);
-		normb += _mm512_reduce_add_ps(b2);
+		b = _mm512_mul_ps(b, b);
+		normb += _mm512_reduce_add_ps(b);
 	}
 
 	for (; i < dim; i++)
@@ -765,15 +768,16 @@ VectorL1Distance(int dim, float *ax, float *bx)
 {
 	float		distance = 0.0;
 	int 		i = 0;
+	__m512 a, b, absdiff;
 
 	// /* Auto-vectorized */
 	// for (int i = 0; i < dim; i++)
 	// 	distance += fabsf(ax[i] - bx[i]);
 	for (; i + sizeof(__m512) <= dim; i += sizeof(__m512))
 	{
-		__m512 a = _mm512_loadu_ps(&ax[i]);
-		__m512 b = _mm512_loadu_ps(&bx[i]);
-		__m512 absdiff = _mm512_abs_ps(_mm512_sub_ps(a, b));
+		a = _mm512_loadu_ps(&ax[i]);
+		b = _mm512_loadu_ps(&bx[i]);
+		absdiff = _mm512_abs_ps(_mm512_sub_ps(a, b));
 		distance += _mm512_reduce_add_ps(absdiff);
 	}
 
@@ -821,15 +825,17 @@ vector_norm(PG_FUNCTION_ARGS)
 	float	   *ax = a->x;
 	double		norm = 0.0;
 	int 		i = 0;
+	__m256 av;
+	__m512d ad, a2;
 
 	// /* Auto-vectorized */
 	// for (int i = 0; i < a->dim; i++)
 	// 	norm += (double) ax[i] * (double) ax[i];
 	for (; i + sizeof(__m256) <= a->dim; i += sizeof(__m256))
 	{
-		__m256 a = _mm256_loadu_ps(&ax[i]);
-		__m512d ad = _mm512_cvtps_pd(a);
-		__m512d a2 = _mm512_mul_pd(ad, ad);
+		av = _mm256_loadu_ps(&ax[i]);
+		ad = _mm512_cvtps_pd(av);
+		a2 = _mm512_mul_pd(ad, ad);
 		norm += _mm512_reduce_add_pd(a2);
 	}
 
@@ -851,6 +857,9 @@ l2_normalize(PG_FUNCTION_ARGS)
 	double		norm = 0;
 	Vector	   *result;
 	float	   *rx;
+	int i = 0;
+	__m256 av;
+	__m512d ad, a2;
 
 	result = InitVector(a->dim);
 	rx = result->x;
@@ -861,9 +870,9 @@ l2_normalize(PG_FUNCTION_ARGS)
 
 	for (; i + sizeof(__m256) <= a->dim; i += sizeof(__m256))
 	{
-		__m256 a = _mm256_loadu_ps(&ax[i]);
-		__m512d ad = _mm512_cvtps_pd(a);
-		__m512d a2 = _mm512_mul_pd(ad, ad);
+		av = _mm256_loadu_ps(&ax[i]);
+		ad = _mm512_cvtps_pd(av);
+		a2 = _mm512_mul_pd(ad, ad);
 		norm += _mm512_reduce_add_pd(a2);
 	}
 
@@ -902,21 +911,22 @@ vector_add(PG_FUNCTION_ARGS)
 	float	   *bx = b->x;
 	Vector	   *result;
 	float	   *rx;
+	int i = 0;
+	__m512 av, bv, sum;
 
 	CheckDims(a, b);
 
 	result = InitVector(a->dim);
 	rx = result->x;
 
-	int i = 0;
 	// /* Auto-vectorized */
 	// for (int i = 0, imax = a->dim; i < imax; i++)
 	// 	rx[i] = ax[i] + bx[i];
 	for (; i + sizeof(__m512) <= a->dim; i += sizeof(__m512))
 	{
-		__m512 a = _mm512_loadu_ps(&ax[i]);
-		__m512 b = _mm512_loadu_ps(&bx[i]);
-		__m512 sum = _mm512_add_ps(a, b);
+		av = _mm512_loadu_ps(&ax[i]);
+		bv = _mm512_loadu_ps(&bx[i]);
+		sum = _mm512_add_ps(av, bv);
 		_mm512_storeu_ps(&rx[i], sum);
 	}
 
@@ -946,6 +956,8 @@ vector_sub(PG_FUNCTION_ARGS)
 	float	   *bx = b->x;
 	Vector	   *result;
 	float	   *rx;
+	int i = 0;
+	__m512 av, bv, diff;
 
 	CheckDims(a, b);
 
@@ -956,12 +968,11 @@ vector_sub(PG_FUNCTION_ARGS)
 	// for (int i = 0, imax = a->dim; i < imax; i++)
 	// 	rx[i] = ax[i] - bx[i];
 
-	int i = 0;
 	for (; i + sizeof(__m512) <= a->dim; i += sizeof(__m512))
 	{
-		__m512 a = _mm512_loadu_ps(&ax[i]);
-		__m512 b = _mm512_loadu_ps(&bx[i]);
-		__m512 diff = _mm512_sub_ps(a, b);
+		av = _mm512_loadu_ps(&ax[i]);
+		bv = _mm512_loadu_ps(&bx[i]);
+		diff = _mm512_sub_ps(av, bv);
 		_mm512_storeu_ps(&rx[i], diff);
 	}
 
@@ -991,6 +1002,8 @@ vector_mul(PG_FUNCTION_ARGS)
 	float	   *bx = b->x;
 	Vector	   *result;
 	float	   *rx;
+	int i = 0;
+	__m512 av, bv, prod;
 
 	CheckDims(a, b);
 
@@ -1001,12 +1014,11 @@ vector_mul(PG_FUNCTION_ARGS)
 	// for (int i = 0, imax = a->dim; i < imax; i++)
 	// 	rx[i] = ax[i] * bx[i];
 
-	int i = 0;
 	for (; i + sizeof(__m512) <= a->dim; i += sizeof(__m512))
 	{
-		__m512 a = _mm512_loadu_ps(&ax[i]);
-		__m512 b = _mm512_loadu_ps(&bx[i]);
-		__m512 prod = _mm512_mul_ps(a, b);
+		av = _mm512_loadu_ps(&ax[i]);
+		bv = _mm512_loadu_ps(&bx[i]);
+		prod = _mm512_mul_ps(av, bv);
 		_mm512_storeu_ps(&rx[i], prod);
 	}
 
@@ -1074,15 +1086,15 @@ binary_quantize(PG_FUNCTION_ARGS)
 	unsigned char *rx = VARBITS(result);
 	int			i = 0;
 	int			count = (a->dim / 8) * 8;
-
-	// /* Auto-vectorized */
+	__m256 axv, cmp;
 	__m256 zero = _mm256_setzero_ps();
+	
 	for (; i < count; i += 8)
 	{
 		unsigned char result_byte = 0;
 
-        __m256 axv = _mm256_loadu_ps(&ax[i]);
-        __m256 cmp = _mm256_cmp_ps(axv, zero, _CMP_GT_OQ);
+        axv = _mm256_loadu_ps(&ax[i]);
+        cmp = _mm256_cmp_ps(axv, zero, _CMP_GT_OQ);
 
         result_byte = (unsigned char)_mm256_movemask_ps(cmp);
         result_byte = reverse_byte(result_byte);
