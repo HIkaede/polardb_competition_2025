@@ -12,13 +12,13 @@ REGRESS = $(patsubst test/sql/%.sql,%,$(TESTS))
 REGRESS_OPTS = --inputdir=test --load-extension=$(EXTENSION)
 
 # To compile for portability, run: make OPTFLAGS=""
-OPTFLAGS = -march=native -mtune=native -mfma -O3 -funroll-loops -ffast-math -flto
+OPTFLAGS = -march=native -mtune=native -mfma -O3 -funsafe-math-optimizations -fno-trapping-math -fno-math-errno -fno-signed-zeros -funroll-loops -flto
 
 # Mac ARM doesn't always support -march=native
 ifeq ($(shell uname -s), Darwin)
 	ifeq ($(shell uname -p), arm)
 		# no difference with -march=armv8.5-a
-		OPTFLAGS =
+		OPTFLAGS =c
 	endif
 endif
 
@@ -30,9 +30,9 @@ endif
 # For auto-vectorization:
 # - GCC (needs -ftree-vectorize OR -O3) - https://gcc.gnu.org/projects/tree-ssa/vectorization.html
 # - Clang (could use pragma instead) - https://llvm.org/docs/Vectorizers.html
-PG_CFLAGS += $(OPTFLAGS) -ftree-vectorize -fassociative-math -fno-signed-zeros -fno-trapping-math -falign-functions=32 -falign-loops=32 -fprefetch-loop-arrays -Wno-error=declaration-after-statement -std=c17
+PG_CFLAGS += $(OPTFLAGS) -ftree-vectorize -Wno-error=declaration-after-statement -std=c17
 
-PG_CPPFLAGS += $(OPTFLAGS) -ftree-vectorize -fassociative-math -fno-signed-zeros -fno-trapping-math -falign-functions=32 -falign-loops=32 -fprefetch-loop-arrays
+PG_CPPFLAGS += $(OPTFLAGS) -ftree-vectorize
 
 PG_LDFLAGS += -mavx -mavx512f -flto
 # Debug GCC auto-vectorization
