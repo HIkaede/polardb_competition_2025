@@ -34,7 +34,7 @@ PG_CFLAGS += $(OPTFLAGS) -ftree-vectorize -Wno-error=declaration-after-statement
 
 PG_CPPFLAGS += $(OPTFLAGS) -ftree-vectorize
 
-PG_LDFLAGS += -mavx -mavx512f -flto
+PG_LDFLAGS += -march=native -mtune=native -flto
 # Debug GCC auto-vectorization
 # PG_CFLAGS += -fopt-info-vec
 

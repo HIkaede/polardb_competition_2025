@@ -44,31 +44,69 @@ HalfvecL2SquaredDistanceDefault(int dim, half * ax, half * bx)
 TARGET_F16C static float
 HalfvecL2SquaredDistanceF16c(int dim, half * ax, half * bx)
 {
-	float		distance;
-	int			i;
-	float		s[8];
-	int			count = (dim / 8) * 8;
-	__m256		dist = _mm256_setzero_ps();
+	float		distance = 0.0;
+	int			i = 0;
 
-	for (i = 0; i < count; i += 8)
+	__m512		sq1 = _mm512_setzero_ps();
+	__m512		sq2 = _mm512_setzero_ps();
+	__m512		sq3 = _mm512_setzero_ps();
+	__m512		sq4 = _mm512_setzero_ps();
+
+	for (; i + 64 <= dim; i += 64)
 	{
-		__m128i		axi = _mm_loadu_si128((__m128i *) (ax + i));
-		__m128i		bxi = _mm_loadu_si128((__m128i *) (bx + i));
-		__m256		axs = _mm256_cvtph_ps(axi);
-		__m256		bxs = _mm256_cvtph_ps(bxi);
-		__m256		diff = _mm256_sub_ps(axs, bxs);
+		__m256i		axi1 = _mm256_loadu_si256((__m256i *) (ax + i));
+		__m256i		axi2 = _mm256_loadu_si256((__m256i *) (ax + i + 16));
+		__m256i		axi3 = _mm256_loadu_si256((__m256i *) (ax + i + 32));
+		__m256i		axi4 = _mm256_loadu_si256((__m256i *) (ax + i + 48));
 
-		dist = _mm256_fmadd_ps(diff, diff, dist);
+		__m256i		bxi1 = _mm256_loadu_si256((__m256i *) (bx + i));
+		__m256i		bxi2 = _mm256_loadu_si256((__m256i *) (bx + i + 16));
+		__m256i		bxi3 = _mm256_loadu_si256((__m256i *) (bx + i + 32));
+		__m256i		bxi4 = _mm256_loadu_si256((__m256i *) (bx + i + 48));
+
+		__m512		axs1 = _mm512_cvtph_ps(axi1);
+		__m512		axs2 = _mm512_cvtph_ps(axi2);
+		__m512		axs3 = _mm512_cvtph_ps(axi3);
+		__m512		axs4 = _mm512_cvtph_ps(axi4);
+
+		__m512		bxs1 = _mm512_cvtph_ps(bxi1);
+		__m512		bxs2 = _mm512_cvtph_ps(bxi2);
+		__m512		bxs3 = _mm512_cvtph_ps(bxi3);
+		__m512		bxs4 = _mm512_cvtph_ps(bxi4);
+
+		__m512		diff1 = _mm512_sub_ps(axs1, bxs1);
+		__m512		diff2 = _mm512_sub_ps(axs2, bxs2);
+		__m512		diff3 = _mm512_sub_ps(axs3, bxs3);
+		__m512		diff4 = _mm512_sub_ps(axs4, bxs4);
+
+		sq1 = _mm512_fmadd_ps(diff1, diff1, sq1);
+		sq2 = _mm512_fmadd_ps(diff2, diff2, sq2);
+		sq3 = _mm512_fmadd_ps(diff3, diff3, sq3);
+		sq4 = _mm512_fmadd_ps(diff4, diff4, sq4);
 	}
 
-	_mm256_storeu_ps(s, dist);
+	sq2 = _mm512_add_ps(sq1, sq2);
+	sq3 = _mm512_add_ps(sq3, sq4);
+	sq2 = _mm512_add_ps(sq2, sq3);
+	distance = _mm512_reduce_add_ps(sq2);
 
-	distance = s[0] + s[1] + s[2] + s[3] + s[4] + s[5] + s[6] + s[7];
+	sq1 = _mm512_setzero_ps();
+
+	for (; i + 16 <= dim; i += 16)
+	{
+		__m256i		axi = _mm256_loadu_si256((__m256i *) (ax + i));
+		__m256i		bxi = _mm256_loadu_si256((__m256i *) (bx + i));
+		__m512		axs = _mm512_cvtph_ps(axi);
+		__m512		bxs = _mm512_cvtph_ps(bxi);
+		__m512		diff = _mm512_sub_ps(axs, bxs);
+
+		sq1 = _mm512_fmadd_ps(diff, diff, sq1);
+	}
+	distance += _mm512_reduce_add_ps(sq1);
 
 	for (; i < dim; i++)
 	{
 		float		diff = HalfToFloat4(ax[i]) - HalfToFloat4(bx[i]);
-
 		distance += diff * diff;
 	}
 

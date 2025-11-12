@@ -67,4 +67,11 @@ typedef struct HalfVector
 
 HalfVector *InitHalfVector(int dim);
 
+double      halfvec_l2_distance_direct(const HalfVector *a, const HalfVector *b);
+double      halfvec_l2_squared_distance_direct(const HalfVector *a, const HalfVector *b);
+double      halfvec_inner_product_direct(const HalfVector *a, const HalfVector *b);
+double      halfvec_negative_inner_product_direct(const HalfVector *a, const HalfVector *b);
+double      halfvec_cosine_distance_direct(const HalfVector *a, const HalfVector *b);
+double      halfvec_l1_distance_direct(const HalfVector *a, const HalfVector *b);
+
 #endif

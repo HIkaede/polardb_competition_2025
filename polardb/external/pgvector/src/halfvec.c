@@ -554,6 +554,13 @@ halfvec_l2_distance(PG_FUNCTION_ARGS)
 	PG_RETURN_FLOAT8(sqrt((double) HalfvecL2SquaredDistance(a->dim, a->x, b->x)));
 }
 
+double
+halfvec_l2_distance_direct(const HalfVector *a, const HalfVector *b)
+{
+	Assert(a->dim == b->dim);
+	return sqrt((double) HalfvecL2SquaredDistance(a->dim, (half *) a->x, (half *) b->x));
+}
+
 /*
  * Get the L2 squared distance between half vectors
  */
@@ -567,6 +574,13 @@ halfvec_l2_squared_distance(PG_FUNCTION_ARGS)
 	CheckDims(a, b);
 
 	PG_RETURN_FLOAT8((double) HalfvecL2SquaredDistance(a->dim, a->x, b->x));
+}
+
+double
+halfvec_l2_squared_distance_direct(const HalfVector *a, const HalfVector *b)
+{
+	Assert(a->dim == b->dim);
+	return (double) HalfvecL2SquaredDistance(a->dim, (half *) a->x, (half *) b->x);
 }
 
 /*
@@ -584,6 +598,13 @@ halfvec_inner_product(PG_FUNCTION_ARGS)
 	PG_RETURN_FLOAT8((double) HalfvecInnerProduct(a->dim, a->x, b->x));
 }
 
+double
+halfvec_inner_product_direct(const HalfVector *a, const HalfVector *b)
+{
+	Assert(a->dim == b->dim);
+	return (double) HalfvecInnerProduct(a->dim, (half *) a->x, (half *) b->x);
+}
+
 /*
  * Get the negative inner product of two half vectors
  */
@@ -597,6 +618,12 @@ halfvec_negative_inner_product(PG_FUNCTION_ARGS)
 	CheckDims(a, b);
 
 	PG_RETURN_FLOAT8((double) -HalfvecInnerProduct(a->dim, a->x, b->x));
+}
+
+double
+halfvec_negative_inner_product_direct(const HalfVector *a, const HalfVector *b)
+{
+	return -halfvec_inner_product_direct(a, b);
 }
 
 /*
@@ -627,6 +654,23 @@ halfvec_cosine_distance(PG_FUNCTION_ARGS)
 		similarity = -1;
 
 	PG_RETURN_FLOAT8(1 - similarity);
+}
+
+double
+halfvec_cosine_distance_direct(const HalfVector *a, const HalfVector *b)
+{
+	Assert(a->dim == b->dim);
+	double similarity = HalfvecCosineSimilarity(a->dim, (half *) a->x, (half *) b->x);
+
+	if (isnan(similarity))
+		return NAN;
+
+	if (similarity > 1.0)
+		similarity = 1.0;
+	else if (similarity < -1.0)
+		similarity = -1.0;
+
+	return 1.0 - similarity;
 }
 
 /*
@@ -668,6 +712,13 @@ halfvec_l1_distance(PG_FUNCTION_ARGS)
 	CheckDims(a, b);
 
 	PG_RETURN_FLOAT8((double) HalfvecL1Distance(a->dim, a->x, b->x));
+}
+
+double
+halfvec_l1_distance_direct(const HalfVector *a, const HalfVector *b)
+{
+	Assert(a->dim == b->dim);
+	return (double) HalfvecL1Distance(a->dim, (half *) a->x, (half *) b->x);
 }
 
 /*

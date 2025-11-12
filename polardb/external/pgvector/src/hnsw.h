@@ -251,11 +251,29 @@ typedef struct HnswTypeInfo
 	void		(*checkValue) (Pointer v);
 }			HnswTypeInfo;
 
+typedef enum HnswDistanceKind
+{
+	HNSW_DISTANCE_KIND_FMGR = 0,
+	HNSW_DISTANCE_KIND_VECTOR_L2,
+	HNSW_DISTANCE_KIND_VECTOR_L2_SQUARED,
+	HNSW_DISTANCE_KIND_VECTOR_INNER_PRODUCT,
+	HNSW_DISTANCE_KIND_VECTOR_NEGATIVE_INNER_PRODUCT,
+	HNSW_DISTANCE_KIND_VECTOR_COSINE,
+	HNSW_DISTANCE_KIND_VECTOR_L1,
+	HNSW_DISTANCE_KIND_HALF_L2,
+	HNSW_DISTANCE_KIND_HALF_L2_SQUARED,
+	HNSW_DISTANCE_KIND_HALF_INNER_PRODUCT,
+	HNSW_DISTANCE_KIND_HALF_NEGATIVE_INNER_PRODUCT,
+	HNSW_DISTANCE_KIND_HALF_COSINE,
+	HNSW_DISTANCE_KIND_HALF_L1
+} 		HnswDistanceKind;
+
 typedef struct HnswSupport
 {
 	FmgrInfo   *procinfo;
 	FmgrInfo   *normprocinfo;
-	Oid			collation;
+	Oid		collation;
+	HnswDistanceKind distanceKind;
 }			HnswSupport;
 
 typedef struct HnswQuery

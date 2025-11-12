@@ -603,6 +603,20 @@ VectorL2SquaredDistance(int dim, float *ax, float *bx)
 	return distance;
 }
 
+double
+vector_l2_distance_direct(const Vector *a, const Vector *b)
+{
+	Assert(a->dim == b->dim);
+	return sqrt((double) VectorL2SquaredDistance(a->dim, (float *) a->x, (float *) b->x));
+}
+
+double
+vector_l2_squared_distance_direct(const Vector *a, const Vector *b)
+{
+	Assert(a->dim == b->dim);
+	return (double) VectorL2SquaredDistance(a->dim, (float *) a->x, (float *) b->x);
+}
+
 /*
  * Get the L2 distance between vectors
  */
@@ -644,6 +658,19 @@ VectorInnerProduct(int dim, float *ax, float *bx)
 		distance += ax[i] * bx[i];
 
 	return distance;
+}
+
+double
+vector_inner_product_direct(const Vector *a, const Vector *b)
+{
+	Assert(a->dim == b->dim);
+	return (double) VectorInnerProduct(a->dim, (float *) a->x, (float *) b->x);
+}
+
+double
+vector_negative_inner_product_direct(const Vector *a, const Vector *b)
+{
+	return -vector_inner_product_direct(a, b);
 }
 
 /*
@@ -693,6 +720,23 @@ VectorCosineSimilarity(int dim, float *ax, float *bx)
 
 	/* Use sqrt(a * b) over sqrt(a) * sqrt(b) */
 	return (double) similarity / sqrt((double) norma * (double) normb);
+}
+
+double
+vector_cosine_distance_direct(const Vector *a, const Vector *b)
+{
+	Assert(a->dim == b->dim);
+	double similarity = VectorCosineSimilarity(a->dim, (float *) a->x, (float *) b->x);
+
+	if (isnan(similarity))
+		return NAN;
+
+	if (similarity > 1.0)
+		similarity = 1.0;
+	else if (similarity < -1.0)
+		similarity = -1.0;
+
+	return 1.0 - similarity;
 }
 
 /*
@@ -762,6 +806,13 @@ VectorL1Distance(int dim, float *ax, float *bx)
 		distance += fabsf(ax[i] - bx[i]);
 
 	return distance;
+}
+
+double
+vector_l1_distance_direct(const Vector *a, const Vector *b)
+{
+	Assert(a->dim == b->dim);
+	return (double) VectorL1Distance(a->dim, (float *) a->x, (float *) b->x);
 }
 
 /*

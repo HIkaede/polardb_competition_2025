@@ -20,6 +20,13 @@ Vector	   *InitVector(int dim);
 void		PrintVector(char *msg, Vector * vector);
 int			vector_cmp_internal(Vector * a, Vector * b);
 
+double      vector_l2_distance_direct(const Vector *a, const Vector *b);
+double      vector_l2_squared_distance_direct(const Vector *a, const Vector *b);
+double      vector_inner_product_direct(const Vector *a, const Vector *b);
+double      vector_negative_inner_product_direct(const Vector *a, const Vector *b);
+double      vector_cosine_distance_direct(const Vector *a, const Vector *b);
+double      vector_l1_distance_direct(const Vector *a, const Vector *b);
+
 /* TODO Move to better place */
 #if PG_VERSION_NUM >= 160000
 #define FUNCTION_PREFIX

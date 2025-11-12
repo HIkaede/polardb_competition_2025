@@ -9,6 +9,7 @@
 #include "fmgr.h"
 #include "hnsw.h"
 #include "lib/pairingheap.h"
+#include "halfvec.h"
 #include "sparsevec.h"
 #include "storage/bufmgr.h"
 #include "utils/datum.h"
@@ -18,6 +19,20 @@
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
 #endif
+
+extern Datum l2_distance(PG_FUNCTION_ARGS);
+extern Datum vector_l2_squared_distance(PG_FUNCTION_ARGS);
+extern Datum inner_product(PG_FUNCTION_ARGS);
+extern Datum vector_negative_inner_product(PG_FUNCTION_ARGS);
+extern Datum cosine_distance(PG_FUNCTION_ARGS);
+extern Datum l1_distance(PG_FUNCTION_ARGS);
+
+extern Datum halfvec_l2_distance(PG_FUNCTION_ARGS);
+extern Datum halfvec_l2_squared_distance(PG_FUNCTION_ARGS);
+extern Datum halfvec_inner_product(PG_FUNCTION_ARGS);
+extern Datum halfvec_negative_inner_product(PG_FUNCTION_ARGS);
+extern Datum halfvec_cosine_distance(PG_FUNCTION_ARGS);
+extern Datum halfvec_l1_distance(PG_FUNCTION_ARGS);
 
 #if PG_VERSION_NUM < 170000
 static inline uint64
@@ -34,6 +49,46 @@ murmurhash64(uint64 data)
 	return h;
 }
 #endif
+
+static inline HnswDistanceKind
+HnswResolveDistanceKind(FmgrInfo *procinfo)
+{
+	PGFunction	addr;
+
+	if (procinfo == NULL)
+		return HNSW_DISTANCE_KIND_FMGR;
+
+	addr = procinfo->fn_addr;
+	if (addr == NULL)
+		return HNSW_DISTANCE_KIND_FMGR;
+
+	if (addr == l2_distance)
+		return HNSW_DISTANCE_KIND_VECTOR_L2;
+	if (addr == vector_l2_squared_distance)
+		return HNSW_DISTANCE_KIND_VECTOR_L2_SQUARED;
+	if (addr == inner_product)
+		return HNSW_DISTANCE_KIND_VECTOR_INNER_PRODUCT;
+	if (addr == vector_negative_inner_product)
+		return HNSW_DISTANCE_KIND_VECTOR_NEGATIVE_INNER_PRODUCT;
+	if (addr == cosine_distance)
+		return HNSW_DISTANCE_KIND_VECTOR_COSINE;
+	if (addr == l1_distance)
+		return HNSW_DISTANCE_KIND_VECTOR_L1;
+	if (addr == halfvec_l2_distance)
+		return HNSW_DISTANCE_KIND_HALF_L2;
+	if (addr == halfvec_l2_squared_distance)
+		return HNSW_DISTANCE_KIND_HALF_L2_SQUARED;
+	if (addr == halfvec_inner_product)
+		return HNSW_DISTANCE_KIND_HALF_INNER_PRODUCT;
+	if (addr == halfvec_negative_inner_product)
+		return HNSW_DISTANCE_KIND_HALF_NEGATIVE_INNER_PRODUCT;
+	if (addr == halfvec_cosine_distance)
+		return HNSW_DISTANCE_KIND_HALF_COSINE;
+	if (addr == halfvec_l1_distance)
+		return HNSW_DISTANCE_KIND_HALF_L1;
+
+	return HNSW_DISTANCE_KIND_FMGR;
+}
 
 /* TID hash table */
 static uint32
@@ -153,6 +208,7 @@ HnswInitSupport(HnswSupport * support, Relation index)
 	support->procinfo = index_getprocinfo(index, 1, HNSW_DISTANCE_PROC);
 	support->collation = index->rd_indcollation[0];
 	support->normprocinfo = HnswOptionalProcInfo(index, HNSW_NORM_PROC);
+	support->distanceKind = HnswResolveDistanceKind(support->procinfo);
 }
 
 /*
@@ -522,6 +578,109 @@ HnswLoadElementFromTuple(HnswElement element, HnswElementTuple etup, bool loadHe
 static inline double
 HnswGetDistance(Datum a, Datum b, HnswSupport * support)
 {
+	switch (support->distanceKind)
+	{
+		case HNSW_DISTANCE_KIND_VECTOR_L2:
+		{
+			const Vector *va = (const Vector *) DatumGetVector(a);
+			const Vector *vb = (const Vector *) DatumGetVector(b);
+
+			return vector_l2_distance_direct(va, vb);
+		}
+
+		case HNSW_DISTANCE_KIND_VECTOR_L2_SQUARED:
+		{
+			const Vector *va = (const Vector *) DatumGetVector(a);
+			const Vector *vb = (const Vector *) DatumGetVector(b);
+
+			return vector_l2_squared_distance_direct(va, vb);
+		}
+
+		case HNSW_DISTANCE_KIND_VECTOR_INNER_PRODUCT:
+		{
+			const Vector *va = (const Vector *) DatumGetVector(a);
+			const Vector *vb = (const Vector *) DatumGetVector(b);
+
+			return vector_inner_product_direct(va, vb);
+		}
+
+		case HNSW_DISTANCE_KIND_VECTOR_NEGATIVE_INNER_PRODUCT:
+		{
+			const Vector *va = (const Vector *) DatumGetVector(a);
+			const Vector *vb = (const Vector *) DatumGetVector(b);
+
+			return vector_negative_inner_product_direct(va, vb);
+		}
+
+		case HNSW_DISTANCE_KIND_VECTOR_COSINE:
+		{
+			const Vector *va = (const Vector *) DatumGetVector(a);
+			const Vector *vb = (const Vector *) DatumGetVector(b);
+
+			return vector_cosine_distance_direct(va, vb);
+		}
+
+		case HNSW_DISTANCE_KIND_VECTOR_L1:
+		{
+			const Vector *va = (const Vector *) DatumGetVector(a);
+			const Vector *vb = (const Vector *) DatumGetVector(b);
+
+			return vector_l1_distance_direct(va, vb);
+		}
+
+		case HNSW_DISTANCE_KIND_HALF_L2:
+		{
+			const HalfVector *ha = (const HalfVector *) DatumGetHalfVector(a);
+			const HalfVector *hb = (const HalfVector *) DatumGetHalfVector(b);
+
+			return halfvec_l2_distance_direct(ha, hb);
+		}
+
+		case HNSW_DISTANCE_KIND_HALF_L2_SQUARED:
+		{
+			const HalfVector *ha = (const HalfVector *) DatumGetHalfVector(a);
+			const HalfVector *hb = (const HalfVector *) DatumGetHalfVector(b);
+
+			return halfvec_l2_squared_distance_direct(ha, hb);
+		}
+
+		case HNSW_DISTANCE_KIND_HALF_INNER_PRODUCT:
+		{
+			const HalfVector *ha = (const HalfVector *) DatumGetHalfVector(a);
+			const HalfVector *hb = (const HalfVector *) DatumGetHalfVector(b);
+
+			return halfvec_inner_product_direct(ha, hb);
+		}
+
+		case HNSW_DISTANCE_KIND_HALF_NEGATIVE_INNER_PRODUCT:
+		{
+			const HalfVector *ha = (const HalfVector *) DatumGetHalfVector(a);
+			const HalfVector *hb = (const HalfVector *) DatumGetHalfVector(b);
+
+			return halfvec_negative_inner_product_direct(ha, hb);
+		}
+
+		case HNSW_DISTANCE_KIND_HALF_COSINE:
+		{
+			const HalfVector *ha = (const HalfVector *) DatumGetHalfVector(a);
+			const HalfVector *hb = (const HalfVector *) DatumGetHalfVector(b);
+
+			return halfvec_cosine_distance_direct(ha, hb);
+		}
+
+		case HNSW_DISTANCE_KIND_HALF_L1:
+		{
+			const HalfVector *ha = (const HalfVector *) DatumGetHalfVector(a);
+			const HalfVector *hb = (const HalfVector *) DatumGetHalfVector(b);
+
+			return halfvec_l1_distance_direct(ha, hb);
+		}
+
+		case HNSW_DISTANCE_KIND_FMGR:
+		default:
+			break;
+	}
+
 	return DatumGetFloat8(FunctionCall2Coll(support->procinfo, support->collation, a, b));
 }
 
@@ -534,6 +693,9 @@ HnswLoadElementImpl(BlockNumber blkno, OffsetNumber offno, double *distance, Hns
 	Buffer		buf;
 	Page		page;
 	HnswElementTuple etup;
+
+	if (index != NULL)
+		PrefetchBuffer(index, MAIN_FORKNUM, blkno);
 
 	/* Read vector */
 	buf = ReadBuffer(index, blkno);
