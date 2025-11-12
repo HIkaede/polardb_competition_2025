@@ -547,7 +547,7 @@ halfvec_to_vector(PG_FUNCTION_ARGS)
 	PG_RETURN_POINTER(result);
 }
 
-VECTOR_TARGET_CLONES static float
+VECTOR_TARGET_CLONES float
 VectorL2SquaredDistance(int dim, float *ax, float *bx)
 {
 	float distance = 0.0;
@@ -615,6 +615,13 @@ vector_l2_squared_distance_direct(const Vector *a, const Vector *b)
 {
 	Assert(a->dim == b->dim);
 	return (double) VectorL2SquaredDistance(a->dim, (float *) a->x, (float *) b->x);
+}
+
+/* Raw API for operator fusion */
+float
+vector_l2_squared_distance_raw(int dim, const float *ax, const float *bx)
+{
+	return VectorL2SquaredDistance(dim, (float *) ax, (float *) bx);
 }
 
 /*

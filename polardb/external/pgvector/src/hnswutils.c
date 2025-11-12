@@ -578,24 +578,23 @@ HnswLoadElementFromTuple(HnswElement element, HnswElementTuple etup, bool loadHe
 static inline double
 HnswGetDistance(Datum a, Datum b, HnswSupport * support)
 {
+	/* Fast path for most common cases - L2 distance */
+	if (likely(support->distanceKind == HNSW_DISTANCE_KIND_VECTOR_L2))
+	{
+		const Vector *va = (const Vector *) DatumGetVector(a);
+		const Vector *vb = (const Vector *) DatumGetVector(b);
+		return vector_l2_distance_direct(va, vb);
+	}
+	else if (support->distanceKind == HNSW_DISTANCE_KIND_VECTOR_L2_SQUARED)
+	{
+		const Vector *va = (const Vector *) DatumGetVector(a);
+		const Vector *vb = (const Vector *) DatumGetVector(b);
+		return vector_l2_squared_distance_direct(va, vb);
+	}
+
+	/* Slower path for other distance types */
 	switch (support->distanceKind)
 	{
-		case HNSW_DISTANCE_KIND_VECTOR_L2:
-		{
-			const Vector *va = (const Vector *) DatumGetVector(a);
-			const Vector *vb = (const Vector *) DatumGetVector(b);
-
-			return vector_l2_distance_direct(va, vb);
-		}
-
-		case HNSW_DISTANCE_KIND_VECTOR_L2_SQUARED:
-		{
-			const Vector *va = (const Vector *) DatumGetVector(a);
-			const Vector *vb = (const Vector *) DatumGetVector(b);
-
-			return vector_l2_squared_distance_direct(va, vb);
-		}
-
 		case HNSW_DISTANCE_KIND_VECTOR_INNER_PRODUCT:
 		{
 			const Vector *va = (const Vector *) DatumGetVector(a);
@@ -737,9 +736,9 @@ HnswLoadElement(HnswElement element, double *distance, HnswQuery * q, Relation i
 }
 
 /*
- * Get the distance for an element
+ * Get the distance for an element - optimized inline version
  */
-static double
+static inline double
 GetElementDistance(char *base, HnswElement element, HnswQuery * q, HnswSupport * support)
 {
 	Datum		value = HnswGetValue(base, element);
@@ -1060,6 +1059,7 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 		if (tuples != NULL)
 			(*tuples) += unvisitedLength;
 
+		/* Optimize for common case: batch process neighbors */
 		for (int i = 0; i < unvisitedLength; i++)
 		{
 			HnswElement eElement;
@@ -1067,7 +1067,9 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 			double		eDistance;
 			bool		alwaysAdd = wlen < ef;
 
+			/* Pre-fetch f outside the conditional for better pipelining */
 			f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
+			double fDistance = f->distance;
 
 			if (inMemory)
 			{
@@ -1082,13 +1084,14 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 
 				/* Avoid any allocations if not adding */
 				eElement = NULL;
-				HnswLoadElementImpl(blkno, offno, &eDistance, q, index, support, inserting, alwaysAdd || discarded != NULL ? NULL : &f->distance, &eElement);
+				HnswLoadElementImpl(blkno, offno, &eDistance, q, index, support, inserting, alwaysAdd || discarded != NULL ? NULL : &fDistance, &eElement);
 
 				if (eElement == NULL)
 					continue;
 			}
 
-			if (eElement == NULL || !(eDistance < f->distance || alwaysAdd))
+			/* Early exit optimization: check distance first */
+			if (eElement == NULL || !(eDistance < fDistance || alwaysAdd))
 			{
 				if (discarded != NULL)
 				{
