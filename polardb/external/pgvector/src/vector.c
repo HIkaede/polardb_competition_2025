@@ -550,57 +550,84 @@ halfvec_to_vector(PG_FUNCTION_ARGS)
 VECTOR_TARGET_CLONES static float
 VectorL2SquaredDistance(int dim, float *ax, float *bx)
 {
-	float distance = 0.0;
-	int i = 0;
-	__m512 sq1 = _mm512_setzero_ps();
-	__m512 sq2 = _mm512_setzero_ps();
-	__m512 sq3 = _mm512_setzero_ps();
-	__m512 sq4 = _mm512_setzero_ps();
+    int i = 0;
+    __m512 sq1 = _mm512_setzero_ps();
+    __m512 sq2 = _mm512_setzero_ps();
+    __m512 sq3 = _mm512_setzero_ps();
+    __m512 sq4 = _mm512_setzero_ps();
+    __m512 sq5 = _mm512_setzero_ps();
+    __m512 sq6 = _mm512_setzero_ps();
+    __m512 sq7 = _mm512_setzero_ps();
+    __m512 sq8 = _mm512_setzero_ps();
 
-	for (; i + 64 <= dim; i += 64)
-	{
-		__m512 a1 = _mm512_loadu_ps(&ax[i]);
-		__m512 a2 = _mm512_loadu_ps(&ax[i + 16]);
-		__m512 a3 = _mm512_loadu_ps(&ax[i + 32]);
-		__m512 a4 = _mm512_loadu_ps(&ax[i + 48]);
+    for (; i + 128 <= dim; i += 128)
+    {
+        _mm_prefetch(&ax[i + 64], _MM_HINT_T0);
+        _mm_prefetch(&bx[i + 64], _MM_HINT_T0);
 
-		__m512 b1 = _mm512_loadu_ps(&bx[i]);
-		__m512 b2 = _mm512_loadu_ps(&bx[i + 16]);
-		__m512 b3 = _mm512_loadu_ps(&bx[i + 32]);
-		__m512 b4 = _mm512_loadu_ps(&bx[i + 48]);
+        __m512 a1 = _mm512_loadu_ps(&ax[i]);
+        __m512 a2 = _mm512_loadu_ps(&ax[i + 16]);
+        __m512 a3 = _mm512_loadu_ps(&ax[i + 32]);
+        __m512 a4 = _mm512_loadu_ps(&ax[i + 48]);
+        __m512 a5 = _mm512_loadu_ps(&ax[i + 64]);
+        __m512 a6 = _mm512_loadu_ps(&ax[i + 80]);
+        __m512 a7 = _mm512_loadu_ps(&ax[i + 96]);
+        __m512 a8 = _mm512_loadu_ps(&ax[i + 112]);
 
-		__m512 diff1 = _mm512_sub_ps(a1, b1);
-		__m512 diff2 = _mm512_sub_ps(a2, b2);
-		__m512 diff3 = _mm512_sub_ps(a3, b3);
-		__m512 diff4 = _mm512_sub_ps(a4, b4);
+        __m512 b1 = _mm512_loadu_ps(&bx[i]);
+        __m512 b2 = _mm512_loadu_ps(&bx[i + 16]);
+        __m512 b3 = _mm512_loadu_ps(&bx[i + 32]);
+        __m512 b4 = _mm512_loadu_ps(&bx[i + 48]);
+        __m512 b5 = _mm512_loadu_ps(&bx[i + 64]);
+        __m512 b6 = _mm512_loadu_ps(&bx[i + 80]);
+        __m512 b7 = _mm512_loadu_ps(&bx[i + 96]);
+        __m512 b8 = _mm512_loadu_ps(&bx[i + 112]);
 
-		sq1 = _mm512_fmadd_ps(diff1, diff1, sq1);
-		sq2 = _mm512_fmadd_ps(diff2, diff2, sq2);
-		sq3 = _mm512_fmadd_ps(diff3, diff3, sq3);
-		sq4 = _mm512_fmadd_ps(diff4, diff4, sq4);
-	}
-	sq2 = _mm512_add_ps(sq1, sq2);
-	sq3 = _mm512_add_ps(sq3, sq4);
-	sq2 = _mm512_add_ps(sq2, sq3);
-	sq1 = _mm512_setzero_ps();
-	distance = _mm512_reduce_add_ps(sq2);
+        __m512 diff1 = _mm512_sub_ps(a1, b1);
+        __m512 diff2 = _mm512_sub_ps(a2, b2);
+        __m512 diff3 = _mm512_sub_ps(a3, b3);
+        __m512 diff4 = _mm512_sub_ps(a4, b4);
+        __m512 diff5 = _mm512_sub_ps(a5, b5);
+        __m512 diff6 = _mm512_sub_ps(a6, b6);
+        __m512 diff7 = _mm512_sub_ps(a7, b7);
+        __m512 diff8 = _mm512_sub_ps(a8, b8);
 
-	for (; i + 16 <= dim; i += 16)
-	{
-		__m512 a = _mm512_loadu_ps(&ax[i]);
-		__m512 b = _mm512_loadu_ps(&bx[i]);
-		__m512 diff = _mm512_sub_ps(a, b);
-		sq1 = _mm512_fmadd_ps(diff, diff, sq1);
-	}
-	distance += _mm512_reduce_add_ps(sq1);
+        sq1 = _mm512_fmadd_ps(diff1, diff1, sq1);
+        sq2 = _mm512_fmadd_ps(diff2, diff2, sq2);
+        sq3 = _mm512_fmadd_ps(diff3, diff3, sq3);
+        sq4 = _mm512_fmadd_ps(diff4, diff4, sq4);
+        sq5 = _mm512_fmadd_ps(diff5, diff5, sq5);
+        sq6 = _mm512_fmadd_ps(diff6, diff6, sq6);
+        sq7 = _mm512_fmadd_ps(diff7, diff7, sq7);
+        sq8 = _mm512_fmadd_ps(diff8, diff8, sq8);
+    }
 
-	for (; i < dim; i++)
-	{
-		float diff = ax[i] - bx[i];
-		distance += diff * diff;
-	}
+    for (; i + 16 <= dim; i += 16)
+    {
+        __m512 a = _mm512_loadu_ps(&ax[i]);
+        __m512 b = _mm512_loadu_ps(&bx[i]);
+        __m512 diff = _mm512_sub_ps(a, b);
+        sq1 = _mm512_fmadd_ps(diff, diff, sq1);
+    }
 
-	return distance;
+    __mmask16 mask = (1 << (dim - i)) - 1;
+    if (dim - i)
+    {
+        __m512 a = _mm512_maskz_loadu_ps(mask, &ax[i]);
+        __m512 b = _mm512_maskz_loadu_ps(mask, &bx[i]);
+        __m512 diff = _mm512_sub_ps(a, b);
+        sq1 = _mm512_fmadd_ps(diff, diff, sq1);
+    }
+
+    sq1 = _mm512_add_ps(sq1, sq2);
+    sq3 = _mm512_add_ps(sq3, sq4);
+    sq5 = _mm512_add_ps(sq5, sq6);
+    sq7 = _mm512_add_ps(sq7, sq8);
+    sq1 = _mm512_add_ps(sq1, sq3);
+    sq5 = _mm512_add_ps(sq5, sq7);
+    sq1 = _mm512_add_ps(sq1, sq5);
+
+    return _mm512_reduce_add_ps(sq1);
 }
 
 double
