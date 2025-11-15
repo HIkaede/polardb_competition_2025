@@ -205,6 +205,15 @@ struct HASHHDR
 	long		accesses;
 	long		collisions;
 #endif
+
+	/*
+	 * Dynamic expansion control fields
+	 * These fields track chain lengths and load factor for intelligent expansion
+	 */
+	double		avg_chain_length;	/* average chain length across all buckets */
+	long		max_chain_length;	/* maximum chain length observed */
+	long		total_chain_length;	/* total length of all chains combined */
+	long		expansion_threshold;	/* threshold for automatic expansion */
 };
 
 #define IS_PARTITIONED(hctl)  ((hctl)->num_partitions != 0)
@@ -643,6 +652,12 @@ hdefault(HTAB *hashp)
 #ifdef HASH_STATISTICS
 	hctl->accesses = hctl->collisions = 0;
 #endif
+
+	/* Initialize dynamic expansion control fields */
+	hctl->avg_chain_length = 0.0;
+	hctl->max_chain_length = 0;
+	hctl->total_chain_length = 0;
+	hctl->expansion_threshold = 1000;	/* Default threshold */
 }
 
 /*
@@ -924,6 +939,65 @@ calc_bucket(HASHHDR *hctl, uint32 hash_val)
 }
 
 /*
+ * Calculate current load factor of the hash table
+ */
+static inline double
+calc_load_factor(HASHHDR *hctl)
+{
+	uint32		num_buckets = hctl->max_bucket + 1;
+	long		total_entries = 0;
+	int			i;
+
+	/* Sum entries across all freelists */
+	for (i = 0; i < NUM_FREELISTS; i++)
+		total_entries += hctl->freeList[i].nentries;
+
+	if (num_buckets == 0)
+		return 0.0;
+
+	return (double) total_entries / (double) num_buckets;
+}
+
+/*
+ * Check if hash table needs expansion based on load factor and chain lengths
+ */
+static inline bool
+should_expand(HASHHDR *hctl)
+{
+	double		load_factor = calc_load_factor(hctl);
+
+	/* Expand if load factor exceeds threshold */
+	if (load_factor > 2.0)  /* Configurable threshold */
+		return true;
+
+	/* Expand if average chain length gets too high */
+	if (hctl->avg_chain_length > 3.0)  /* Configurable threshold */
+		return true;
+
+	/* Expand if any individual chain gets too long */
+	if (hctl->max_chain_length > 10)  /* Configurable threshold */
+		return true;
+
+	return false;
+}
+
+/*
+ * Update chain length statistics
+ */
+static inline void
+update_chain_stats(HASHHDR *hctl, int chain_length)
+{
+	if (chain_length > hctl->max_chain_length)
+		hctl->max_chain_length = chain_length;
+
+	/* Update rolling average - simple exponential smoothing */
+	if (hctl->avg_chain_length == 0.0)
+		hctl->avg_chain_length = chain_length;
+	else
+		hctl->avg_chain_length = 0.9 * hctl->avg_chain_length + 0.1 * chain_length;
+}
+
+/*
  * hash_search -- look up key in table and perform action
  * hash_search_with_hash_value -- same, with key's hash value already computed
  *
@@ -980,6 +1054,7 @@ hash_search_with_hash_value(HTAB *hashp,
 	HASHBUCKET	currBucket;
 	HASHBUCKET *prevBucketPtr;
 	HashCompareFunc match;
+	int chain_length = 0;
 
 #ifdef HASH_STATISTICS
 	hash_accesses++;
@@ -999,10 +1074,12 @@ hash_search_with_hash_value(HTAB *hashp,
 		/*
 		 * Can't split if running in partitioned mode, nor if frozen, nor if
 		 * table is the subject of any active hash_seq_search scans.
+		 *
+		 * Use intelligent expansion based on load factor and chain lengths
+		 * instead of just entry count vs bucket count.
 		 */
-		if (hctl->freeList[0].nentries > (long) hctl->max_bucket &&
-			!IS_PARTITIONED(hctl) && !hashp->frozen &&
-			!has_seq_scans(hashp))
+		if (!IS_PARTITIONED(hctl) && !hashp->frozen &&
+			!has_seq_scans(hashp) && should_expand(hctl))
 			(void) expand_table(hashp);
 	}
 
@@ -1030,6 +1107,7 @@ hash_search_with_hash_value(HTAB *hashp,
 
 	while (currBucket != NULL)
 	{
+		chain_length++;
 		if (currBucket->hashvalue == hashvalue &&
 			match(ELEMENTKEY(currBucket), keyPtr, keysize) == 0)
 			break;
@@ -1039,6 +1117,17 @@ hash_search_with_hash_value(HTAB *hashp,
 		hash_collisions++;
 		hctl->collisions++;
 #endif
+	}
+
+	/* Update chain length statistics after traversal */
+	update_chain_stats(hctl, chain_length);
+
+	/* Check if we need expansion even during search (for performance) */
+	if (action == HASH_FIND && !IS_PARTITIONED(hctl) && !hashp->frozen &&
+		!has_seq_scans(hashp) && should_expand(hctl))
+	{
+		/* Try to expand, but don't fail if we can't */
+		(void) expand_table(hashp);
 	}
 
 	if (foundPtr)
