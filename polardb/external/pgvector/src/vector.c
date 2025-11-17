@@ -562,9 +562,6 @@ VectorL2SquaredDistance(int dim, float *ax, float *bx)
 
     for (; i + 128 <= dim; i += 128)
     {
-        _mm_prefetch(&ax[i + 64], _MM_HINT_T0);
-        _mm_prefetch(&bx[i + 64], _MM_HINT_T0);
-
         __m512 a1 = _mm512_loadu_ps(&ax[i]);
         __m512 a2 = _mm512_loadu_ps(&ax[i + 16]);
         __m512 a3 = _mm512_loadu_ps(&ax[i + 32]);
@@ -602,6 +599,31 @@ VectorL2SquaredDistance(int dim, float *ax, float *bx)
         sq8 = _mm512_fmadd_ps(diff8, diff8, sq8);
     }
 
+	if (i + 64 <= dim)
+	{
+		__m512 a1 = _mm512_loadu_ps(&ax[i]);
+		__m512 a2 = _mm512_loadu_ps(&ax[i + 16]);
+		__m512 a3 = _mm512_loadu_ps(&ax[i + 32]);
+		__m512 a4 = _mm512_loadu_ps(&ax[i + 48]);
+
+		__m512 b1 = _mm512_loadu_ps(&bx[i]);
+		__m512 b2 = _mm512_loadu_ps(&bx[i + 16]);
+		__m512 b3 = _mm512_loadu_ps(&bx[i + 32]);
+		__m512 b4 = _mm512_loadu_ps(&bx[i + 48]);
+
+		__m512 diff1 = _mm512_sub_ps(a1, b1);
+		__m512 diff2 = _mm512_sub_ps(a2, b2);
+		__m512 diff3 = _mm512_sub_ps(a3, b3);
+		__m512 diff4 = _mm512_sub_ps(a4, b4);
+
+		sq1 = _mm512_fmadd_ps(diff1, diff1, sq1);
+		sq2 = _mm512_fmadd_ps(diff2, diff2, sq2);
+		sq3 = _mm512_fmadd_ps(diff3, diff3, sq3);
+		sq4 = _mm512_fmadd_ps(diff4, diff4, sq4);
+
+		i += 64;
+	}
+
     for (; i + 16 <= dim; i += 16)
     {
         __m512 a = _mm512_loadu_ps(&ax[i]);
@@ -611,7 +633,7 @@ VectorL2SquaredDistance(int dim, float *ax, float *bx)
     }
 
     __mmask16 mask = (1 << (dim - i)) - 1;
-    if (dim - i)
+    if (i < dim)
     {
         __m512 a = _mm512_maskz_loadu_ps(mask, &ax[i]);
         __m512 b = _mm512_maskz_loadu_ps(mask, &bx[i]);

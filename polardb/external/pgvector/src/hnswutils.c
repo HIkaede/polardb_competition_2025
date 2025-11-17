@@ -579,17 +579,17 @@ static inline double
 HnswGetDistance(Datum a, Datum b, HnswSupport * support)
 {
 	/* Fast path for most common cases - L2 distance */
-	if (likely(support->distanceKind == HNSW_DISTANCE_KIND_VECTOR_L2))
-	{
-		const Vector *va = (const Vector *) DatumGetVector(a);
-		const Vector *vb = (const Vector *) DatumGetVector(b);
-		return vector_l2_distance_direct(va, vb);
-	}
-	else if (support->distanceKind == HNSW_DISTANCE_KIND_VECTOR_L2_SQUARED)
+	if (likely(support->distanceKind == HNSW_DISTANCE_KIND_VECTOR_L2_SQUARED))
 	{
 		const Vector *va = (const Vector *) DatumGetVector(a);
 		const Vector *vb = (const Vector *) DatumGetVector(b);
 		return vector_l2_squared_distance_direct(va, vb);
+	}
+	else if (support->distanceKind == HNSW_DISTANCE_KIND_VECTOR_L2)
+	{
+		const Vector *va = (const Vector *) DatumGetVector(a);
+		const Vector *vb = (const Vector *) DatumGetVector(b);
+		return vector_l2_distance_direct(va, vb);
 	}
 
 	/* Slower path for other distance types */
@@ -692,9 +692,6 @@ HnswLoadElementImpl(BlockNumber blkno, OffsetNumber offno, double *distance, Hns
 	Buffer		buf;
 	Page		page;
 	HnswElementTuple etup;
-
-	if (index != NULL)
-		PrefetchBuffer(index, MAIN_FORKNUM, blkno);
 
 	/* Read vector */
 	buf = ReadBuffer(index, blkno);

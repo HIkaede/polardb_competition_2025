@@ -1122,14 +1122,6 @@ hash_search_with_hash_value(HTAB *hashp,
 	/* Update chain length statistics after traversal */
 	update_chain_stats(hctl, chain_length);
 
-	/* Check if we need expansion even during search (for performance) */
-	if (action == HASH_FIND && !IS_PARTITIONED(hctl) && !hashp->frozen &&
-		!has_seq_scans(hashp) && should_expand(hctl))
-	{
-		/* Try to expand, but don't fail if we can't */
-		(void) expand_table(hashp);
-	}
-
 	if (foundPtr)
 		*foundPtr = (bool) (currBucket != NULL);
 
