@@ -12,7 +12,7 @@ REGRESS = $(patsubst test/sql/%.sql,%,$(TESTS))
 REGRESS_OPTS = --inputdir=test --load-extension=$(EXTENSION)
 
 # To compile for portability, run: make OPTFLAGS=""
-OPTFLAGS = -march=native -mtune=native -mfma -O3 -funsafe-math-optimizations -fno-trapping-math -fno-math-errno -fno-signed-zeros -funroll-loops -flto -finline-functions -fomit-frame-pointer
+OPTFLAGS = -march=native -mtune=native -mfma -O3 -funsafe-math-optimizations -fno-trapping-math -fno-math-errno -fno-signed-zeros -funroll-loops -finline-functions -fomit-frame-pointer
 
 # Mac ARM doesn't always support -march=native
 ifeq ($(shell uname -s), Darwin)
