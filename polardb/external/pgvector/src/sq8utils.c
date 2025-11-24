@@ -2,6 +2,7 @@
 #include "sq8utils.h"
 #include "halfvec.h"
 #include <math.h>
+#include <immintrin.h>
 
 #if defined(USE_TARGET_CLONES)
 #define VECTOR_TARGET_CLONES __attribute__((target_clones("default", "avx2", "avx512f", "fma")))
@@ -9,22 +10,70 @@
 #define VECTOR_TARGET_CLONES
 #endif
 
-void
-QuantizeVector(Vector * v, VectorSQ8 * out)
+static inline float
+_mm256_hmin_ps(__m256 a)
 {
-	int			dim = v->dim;
-	float	   *x = v->x;
-	float		min = x[0];
-	float		max = x[0];
-	float		diff;
-	int			i;
+	__m256 b;
+	__m128 low, high, tmp;
 
-	for (i = 1; i < dim; i++)
+	b = _mm256_permute2f128_ps(a, a, 1);
+	a = _mm256_min_ps(a, b);
+
+	low = _mm256_extractf128_ps(a, 0);
+	high = _mm256_extractf128_ps(a, 1);
+	tmp = _mm_min_ps(low, high);
+
+	tmp = _mm_min_ps(tmp, _mm_shuffle_ps(tmp, tmp, _MM_SHUFFLE(1, 0, 3, 2)));
+	tmp = _mm_min_ps(tmp, _mm_shuffle_ps(tmp, tmp, _MM_SHUFFLE(2, 3, 0, 1)));
+	return _mm_cvtss_f32(tmp);
+}
+
+static inline float
+_mm256_hmax_ps(__m256 a)
+{
+	__m256 b;
+	__m128 low, high, tmp;
+
+	b = _mm256_permute2f128_ps(a, a, 1);
+	a = _mm256_max_ps(a, b);
+
+	low = _mm256_extractf128_ps(a, 0);
+	high = _mm256_extractf128_ps(a, 1);
+	tmp = _mm_max_ps(low, high);
+
+	tmp = _mm_max_ps(tmp, _mm_shuffle_ps(tmp, tmp, _MM_SHUFFLE(1, 0, 3, 2)));
+	tmp = _mm_max_ps(tmp, _mm_shuffle_ps(tmp, tmp, _MM_SHUFFLE(0, 0, 2, 2)));
+	return _mm_cvtss_f32(tmp);
+}
+
+void
+QuantizeVector(Vector *v, VectorSQ8 *out)
+{
+	int dim = v->dim;
+	float *x = v->x;
+	float min = x[0];
+	float max = x[0];
+	float diff;
+	int i;
+	__m256 min_vec = _mm256_set1_ps(min);
+	__m256 max_vec = _mm256_set1_ps(max);
+	__m256 vec;
+	__mmask8 mask;
+	__m128 low, high;
+
+	for (i = 0; i <= dim - 8; i += 8)
 	{
-		if (x[i] < min)
-			min = x[i];
-		if (x[i] > max)
-			max = x[i];
+		vec = _mm256_loadu_ps(&x[i]);
+		min_vec = _mm256_min_ps(min_vec, vec);
+		max_vec = _mm256_max_ps(max_vec, vec);
+	}
+	min = _mm256_hmin_ps(min_vec);
+	max = _mm256_hmax_ps(max_vec);
+
+	for (; i < dim; i++)
+	{
+		min = fminf(min, x[i]);
+		max = fmaxf(max, x[i]);
 	}
 
 	diff = max - min;
@@ -36,15 +85,14 @@ QuantizeVector(Vector * v, VectorSQ8 * out)
 
 	if (diff == 0)
 	{
-		for (i = 0; i < dim; i++)
-			out->data[i] = 0;
+		memset(out->data, 0, dim * sizeof(uint8));
 	}
 	else
 	{
-		float		inv_diff = 1.0f / diff;
+		float inv_diff = 1.0f / diff;
 
 		for (i = 0; i < dim; i++)
-			out->data[i] = (uint8) ((x[i] - min) * inv_diff * 255.0f);
+			out->data[i] = (uint8)((x[i] - min) * inv_diff * 255.0f);
 	}
 }
 
