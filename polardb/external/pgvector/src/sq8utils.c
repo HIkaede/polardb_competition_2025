@@ -58,8 +58,6 @@ QuantizeVector(Vector *v, VectorSQ8 *out)
 	__m256 min_vec = _mm256_set1_ps(min);
 	__m256 max_vec = _mm256_set1_ps(max);
 	__m256 vec;
-	__mmask8 mask;
-	__m128 low, high;
 
 	for (i = 0; i <= dim - 8; i += 8)
 	{
