@@ -252,12 +252,22 @@ typedef struct HnswTypeInfo
 	void		(*checkValue) (Pointer v);
 }			HnswTypeInfo;
 
+typedef enum HnswDistType
+{
+	HNSW_DIST_L2,
+	HNSW_DIST_IP,
+	HNSW_DIST_NEG_IP,
+	HNSW_DIST_COSINE,
+	HNSW_DIST_OTHER
+}			HnswDistType;
+
 typedef struct HnswSupport
 {
 	FmgrInfo   *procinfo;
 	FmgrInfo   *normprocinfo;
 	Oid			collation;
 	bool		is_sq8;
+	HnswDistType distType;
 }			HnswSupport;
 
 typedef struct HnswQuery

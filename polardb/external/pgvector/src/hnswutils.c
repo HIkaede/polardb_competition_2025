@@ -146,6 +146,9 @@ HnswOptionalProcInfo(Relation index, uint16 procnum)
 
 extern Datum l2_distance(PG_FUNCTION_ARGS);
 extern Datum vector_l2_squared_distance(PG_FUNCTION_ARGS);
+extern Datum inner_product(PG_FUNCTION_ARGS);
+extern Datum vector_negative_inner_product(PG_FUNCTION_ARGS);
+extern Datum cosine_distance(PG_FUNCTION_ARGS);
 
 /*
  * Init support functions
@@ -162,7 +165,22 @@ HnswInitSupport(HnswSupport * support, Relation index)
 	typeInfo = HnswGetTypeInfo(index);
 	support->is_sq8 = (typeInfo->normalize == l2_normalize) &&
 					  (support->procinfo->fn_addr == l2_distance ||
-					   support->procinfo->fn_addr == vector_l2_squared_distance);
+					   support->procinfo->fn_addr == vector_l2_squared_distance ||
+					   support->procinfo->fn_addr == inner_product ||
+					   support->procinfo->fn_addr == vector_negative_inner_product ||
+					   support->procinfo->fn_addr == cosine_distance);
+
+	if (support->procinfo->fn_addr == l2_distance ||
+		support->procinfo->fn_addr == vector_l2_squared_distance)
+		support->distType = HNSW_DIST_L2;
+	else if (support->procinfo->fn_addr == inner_product)
+		support->distType = HNSW_DIST_IP;
+	else if (support->procinfo->fn_addr == vector_negative_inner_product)
+		support->distType = HNSW_DIST_NEG_IP;
+	else if (support->procinfo->fn_addr == cosine_distance)
+		support->distType = HNSW_DIST_COSINE;
+	else
+		support->distType = HNSW_DIST_OTHER;
 }
 
 /*
@@ -536,15 +554,57 @@ HnswGetDistance(Datum a, Datum b, HnswSupport * support)
 	{
 		Vector *va = (Vector *) DatumGetPointer(a);
 		Vector *vb = (Vector *) DatumGetPointer(b);
-		bool a_is_sq8 = va->unused == 1;
-		bool b_is_sq8 = vb->unused == 1;
+		int mask = va->unused | (vb->unused << 1);
 
-		if (a_is_sq8 && b_is_sq8)
-			return L2SquaredDistanceSQ8((VectorSQ8 *) va, (VectorSQ8 *) vb);
-		else if (a_is_sq8)
-			return L2SquaredDistanceSQ8ToVector((VectorSQ8 *) va, vb);
-		else if (b_is_sq8)
-			return L2SquaredDistanceSQ8ToVector((VectorSQ8 *) vb, va);
+		switch (support->distType)
+		{
+			case HNSW_DIST_L2:
+				switch (mask)
+				{
+					case 3:
+						return L2SquaredDistanceSQ8((VectorSQ8 *) va, (VectorSQ8 *) vb);
+					case 1:
+						return L2SquaredDistanceSQ8ToVector((VectorSQ8 *) va, vb);
+					case 2:
+						return L2SquaredDistanceSQ8ToVector((VectorSQ8 *) vb, va);
+				}
+				break;
+			case HNSW_DIST_IP:
+				switch (mask)
+				{
+					case 3:
+						return InnerProductSQ8((VectorSQ8 *) va, (VectorSQ8 *) vb);
+					case 1:
+						return InnerProductSQ8ToVector((VectorSQ8 *) va, vb);
+					case 2:
+						return InnerProductSQ8ToVector((VectorSQ8 *) vb, va);
+				}
+				break;
+			case HNSW_DIST_NEG_IP:
+				switch (mask)
+				{
+					case 3:
+						return -InnerProductSQ8((VectorSQ8 *) va, (VectorSQ8 *) vb);
+					case 1:
+						return -InnerProductSQ8ToVector((VectorSQ8 *) va, vb);
+					case 2:
+						return -InnerProductSQ8ToVector((VectorSQ8 *) vb, va);
+				}
+				break;
+			case HNSW_DIST_COSINE:
+				switch (mask)
+				{
+					case 3:
+						return CosineDistanceSQ8((VectorSQ8 *) va, (VectorSQ8 *) vb);
+					case 1:
+						return CosineDistanceSQ8ToVector((VectorSQ8 *) va, vb);
+					case 2:
+						return CosineDistanceSQ8ToVector((VectorSQ8 *) vb, va);
+				}
+				break;
+			default:
+				break;
+		}
 	}
 
 	return DatumGetFloat8(FunctionCall2Coll(support->procinfo, support->collation, a, b));
