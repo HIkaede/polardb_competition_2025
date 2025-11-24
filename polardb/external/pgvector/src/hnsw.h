@@ -273,6 +273,8 @@ typedef struct HnswSupport
 typedef struct HnswQuery
 {
 	Datum		value;
+	double		sum_bx;
+	double		sum_bx_sq;
 }			HnswQuery;
 
 typedef struct HnswBuildState

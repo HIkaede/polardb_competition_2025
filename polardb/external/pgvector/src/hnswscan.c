@@ -30,6 +30,24 @@ GetScanItems(IndexScanDesc scan, Datum value)
 	q->value = value;
 	so->m = m;
 
+	if (so->support.is_sq8 && so->support.distType == HNSW_DIST_L2)
+	{
+		Vector	   *vec = DatumGetVector(value);
+		int			dim = vec->dim;
+		float	   *x = vec->x;
+		double		sum = 0.0;
+		double		sum_sq = 0.0;
+
+		for (int i = 0; i < dim; i++)
+		{
+			sum += x[i];
+			sum_sq += x[i] * x[i];
+		}
+
+		q->sum_bx = sum;
+		q->sum_bx_sq = sum_sq;
+	}
+
 	if (entryPoint == NULL)
 		return NIL;
 

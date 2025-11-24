@@ -611,6 +611,25 @@ HnswGetDistance(Datum a, Datum b, HnswSupport * support)
 }
 
 /*
+ * Calculate the distance between query and value
+ */
+static inline double
+HnswGetDistanceQuery(HnswQuery * q, Datum b, HnswSupport * support)
+{
+	if (support->is_sq8 && support->distType == HNSW_DIST_L2)
+	{
+		Vector	   *va = (Vector *) DatumGetPointer(q->value);
+		Vector	   *vb = (Vector *) DatumGetPointer(b);
+		int			mask = va->unused | (vb->unused << 1);
+
+		if (mask == 2)
+			return L2SquaredDistanceSQ8ToVectorExpanded((VectorSQ8 *) vb, va, q->sum_bx, q->sum_bx_sq);
+	}
+
+	return HnswGetDistance(q->value, b, support);
+}
+
+/*
  * Load an element and optionally get its distance from q
  */
 static void
@@ -635,7 +654,7 @@ HnswLoadElementImpl(BlockNumber blkno, OffsetNumber offno, double *distance, Hns
 		if (DatumGetPointer(q->value) == NULL)
 			*distance = 0;
 		else
-			*distance = HnswGetDistance(q->value, PointerGetDatum(&etup->data), support);
+			*distance = HnswGetDistanceQuery(q, PointerGetDatum(&etup->data), support);
 	}
 
 	/* Load element */
@@ -667,7 +686,7 @@ GetElementDistance(char *base, HnswElement element, HnswQuery * q, HnswSupport *
 {
 	Datum		value = HnswGetValue(base, element);
 
-	return HnswGetDistance(q->value, value, support);
+	return HnswGetDistanceQuery(q, value, support);
 }
 
 /*

@@ -19,6 +19,7 @@ typedef struct VectorSQ8
 void QuantizeVector(Vector * v, VectorSQ8 * out);
 float L2SquaredDistanceSQ8(VectorSQ8 * a, VectorSQ8 * b);
 float L2SquaredDistanceSQ8ToVector(VectorSQ8 * a, Vector * b);
+float L2SquaredDistanceSQ8ToVectorExpanded(VectorSQ8 * a, Vector * b, double sum_bx, double sum_bx_sq);
 float InnerProductSQ8(VectorSQ8 * a, VectorSQ8 * b);
 float InnerProductSQ8ToVector(VectorSQ8 * a, Vector * b);
 float CosineDistanceSQ8(VectorSQ8 * a, VectorSQ8 * b);

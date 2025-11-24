@@ -10,42 +10,6 @@
 #define VECTOR_TARGET_CLONES
 #endif
 
-static inline float
-_mm256_hmin_ps(__m256 a)
-{
-	__m256 b;
-	__m128 low, high, tmp;
-
-	b = _mm256_permute2f128_ps(a, a, 1);
-	a = _mm256_min_ps(a, b);
-
-	low = _mm256_extractf128_ps(a, 0);
-	high = _mm256_extractf128_ps(a, 1);
-	tmp = _mm_min_ps(low, high);
-
-	tmp = _mm_min_ps(tmp, _mm_shuffle_ps(tmp, tmp, _MM_SHUFFLE(1, 0, 3, 2)));
-	tmp = _mm_min_ps(tmp, _mm_shuffle_ps(tmp, tmp, _MM_SHUFFLE(2, 3, 0, 1)));
-	return _mm_cvtss_f32(tmp);
-}
-
-static inline float
-_mm256_hmax_ps(__m256 a)
-{
-	__m256 b;
-	__m128 low, high, tmp;
-
-	b = _mm256_permute2f128_ps(a, a, 1);
-	a = _mm256_max_ps(a, b);
-
-	low = _mm256_extractf128_ps(a, 0);
-	high = _mm256_extractf128_ps(a, 1);
-	tmp = _mm_max_ps(low, high);
-
-	tmp = _mm_max_ps(tmp, _mm_shuffle_ps(tmp, tmp, _MM_SHUFFLE(1, 0, 3, 2)));
-	tmp = _mm_max_ps(tmp, _mm_shuffle_ps(tmp, tmp, _MM_SHUFFLE(0, 0, 2, 2)));
-	return _mm_cvtss_f32(tmp);
-}
-
 void
 QuantizeVector(Vector *v, VectorSQ8 *out)
 {
@@ -55,20 +19,8 @@ QuantizeVector(Vector *v, VectorSQ8 *out)
 	float max = x[0];
 	float diff;
 	int i;
-	__m256 min_vec = _mm256_set1_ps(min);
-	__m256 max_vec = _mm256_set1_ps(max);
-	__m256 vec;
 
-	for (i = 0; i <= dim - 8; i += 8)
-	{
-		vec = _mm256_loadu_ps(&x[i]);
-		min_vec = _mm256_min_ps(min_vec, vec);
-		max_vec = _mm256_max_ps(max_vec, vec);
-	}
-	min = _mm256_hmin_ps(min_vec);
-	max = _mm256_hmax_ps(max_vec);
-
-	for (; i < dim; i++)
+	for (i = 0; i < dim; i++)
 	{
 		min = fminf(min, x[i]);
 		max = fmaxf(max, x[i]);
@@ -142,6 +94,35 @@ float
 L2SquaredDistanceSQ8ToVector(VectorSQ8 * a, Vector * b)
 {
 	return L2SquaredDistanceSQ8ToVectorImpl(a->dim, a->data, b->x, a->min, a->diff);
+}
+
+VECTOR_TARGET_CLONES static float
+L2SquaredDistanceSQ8ToVectorExpandedImpl(int dim, uint8 *ax, float *bx, float min_a, float diff_a, double sum_bx, double sum_bx_sq)
+{
+	long long	sum_ax = 0;
+	long long	sum_ax_sq = 0;
+	double		sum_ax_bx = 0.0;
+	int			i;
+
+	for (i = 0; i < dim; i++)
+	{
+		sum_ax += ax[i];
+		sum_ax_sq += (int) ax[i] * (int) ax[i];
+		sum_ax_bx += (double) ax[i] * (double) bx[i];
+	}
+
+	double		scale_a = diff_a / 255.0f;
+	double		term1 = (double) dim * min_a * min_a - 2 * min_a * sum_bx + sum_bx_sq;
+	double		term2 = 2 * scale_a * min_a * sum_ax - 2 * scale_a * sum_ax_bx;
+	double		term3 = scale_a * scale_a * sum_ax_sq;
+
+	return (float) (term1 + term2 + term3);
+}
+
+float
+L2SquaredDistanceSQ8ToVectorExpanded(VectorSQ8 * a, Vector * b, double sum_bx, double sum_bx_sq)
+{
+	return L2SquaredDistanceSQ8ToVectorExpandedImpl(a->dim, a->data, b->x, a->min, a->diff, sum_bx, sum_bx_sq);
 }
 
 VECTOR_TARGET_CLONES static float
