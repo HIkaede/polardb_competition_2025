@@ -144,6 +144,9 @@ HnswOptionalProcInfo(Relation index, uint16 procnum)
 	return index_getprocinfo(index, 1, procnum);
 }
 
+extern Datum l2_distance(PG_FUNCTION_ARGS);
+extern Datum vector_l2_squared_distance(PG_FUNCTION_ARGS);
+
 /*
  * Init support functions
  */
@@ -157,7 +160,9 @@ HnswInitSupport(HnswSupport * support, Relation index)
 	support->normprocinfo = HnswOptionalProcInfo(index, HNSW_NORM_PROC);
 
 	typeInfo = HnswGetTypeInfo(index);
-	support->is_sq8 = (typeInfo->normalize == l2_normalize);
+	support->is_sq8 = (typeInfo->normalize == l2_normalize) &&
+					  (support->procinfo->fn_addr == l2_distance ||
+					   support->procinfo->fn_addr == vector_l2_squared_distance);
 }
 
 /*
@@ -535,11 +540,11 @@ HnswGetDistance(Datum a, Datum b, HnswSupport * support)
 		bool b_is_sq8 = vb->unused == 1;
 
 		if (a_is_sq8 && b_is_sq8)
-			return L2DistanceSQ8((VectorSQ8 *) va, (VectorSQ8 *) vb);
+			return L2SquaredDistanceSQ8((VectorSQ8 *) va, (VectorSQ8 *) vb);
 		else if (a_is_sq8)
-			return L2DistanceSQ8ToVector((VectorSQ8 *) va, vb);
+			return L2SquaredDistanceSQ8ToVector((VectorSQ8 *) va, vb);
 		else if (b_is_sq8)
-			return L2DistanceSQ8ToVector((VectorSQ8 *) vb, va);
+			return L2SquaredDistanceSQ8ToVector((VectorSQ8 *) vb, va);
 	}
 
 	return DatumGetFloat8(FunctionCall2Coll(support->procinfo, support->collation, a, b));

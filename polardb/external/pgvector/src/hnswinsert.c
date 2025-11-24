@@ -713,7 +713,7 @@ HnswInsertTupleOnDisk(Relation index, HnswSupport * support, Datum value, ItemPo
 	/* Create an element */
 	element = HnswInitElement(base, heaptid, m, HnswGetMl(m), HnswGetMaxLevel(m), NULL);
 
-	if (HnswGetTypeInfo(index)->normalize == l2_normalize)
+	if (support->is_sq8)
 	{
 		Vector *vec = DatumGetVector(value);
 		VectorSQ8 *vecSq8 = palloc(VECTOR_SQ8_SIZE(vec->dim));

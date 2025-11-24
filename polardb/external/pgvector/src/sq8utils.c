@@ -40,7 +40,7 @@ QuantizeVector(Vector * v, VectorSQ8 * out)
 }
 
 float
-L2DistanceSQ8(VectorSQ8 * a, VectorSQ8 * b)
+L2SquaredDistanceSQ8(VectorSQ8 * a, VectorSQ8 * b)
 {
 	int			dim = a->dim;
 	uint8	   *ax = a->data;
@@ -61,11 +61,11 @@ L2DistanceSQ8(VectorSQ8 * a, VectorSQ8 * b)
 		sum += diff * diff;
 	}
 
-	return sqrt(sum);
+	return sum;
 }
 
 float
-L2DistanceSQ8ToVector(VectorSQ8 * a, Vector * b)
+L2SquaredDistanceSQ8ToVector(VectorSQ8 * a, Vector * b)
 {
 	int			dim = a->dim;
 	uint8	   *ax = a->data;
@@ -83,5 +83,5 @@ L2DistanceSQ8ToVector(VectorSQ8 * a, Vector * b)
 		sum += diff * diff;
 	}
 
-	return sqrt(sum);
+	return sum;
 }

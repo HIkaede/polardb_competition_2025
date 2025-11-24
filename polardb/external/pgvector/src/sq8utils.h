@@ -17,7 +17,7 @@ typedef struct VectorSQ8
 #define VECTOR_SQ8_SIZE(_dim)		(offsetof(VectorSQ8, data) + sizeof(uint8)*(_dim))
 
 void QuantizeVector(Vector * v, VectorSQ8 * out);
-float L2DistanceSQ8(VectorSQ8 * a, VectorSQ8 * b);
-float L2DistanceSQ8ToVector(VectorSQ8 * a, Vector * b);
+float L2SquaredDistanceSQ8(VectorSQ8 * a, VectorSQ8 * b);
+float L2SquaredDistanceSQ8ToVector(VectorSQ8 * a, Vector * b);
 
 #endif
