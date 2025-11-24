@@ -491,7 +491,10 @@ InsertTuple(Relation index, Datum *values, bool *isnull, ItemPointer heaptid, Hn
 		return false;
 
 	/* Get datum size */
-	valueSize = VARSIZE_ANY(DatumGetPointer(value));
+	if (buildstate->typeInfo->normalize == l2_normalize)
+		valueSize = VECTOR_SQ8_SIZE(DatumGetVector(value)->dim);
+	else
+		valueSize = VARSIZE_ANY(DatumGetPointer(value));
 
 	/* Ensure graph not flushed when inserting */
 	LWLockAcquire(flushLock, LW_SHARED);
@@ -548,7 +551,11 @@ InsertTuple(Relation index, Datum *values, bool *isnull, ItemPointer heaptid, Hn
 	LWLockRelease(&graph->allocatorLock);
 
 	/* Copy the datum */
-	memcpy(valuePtr, DatumGetPointer(value), valueSize);
+	if (buildstate->typeInfo->normalize == l2_normalize)
+		QuantizeVector(DatumGetVector(value), (VectorSQ8 *) valuePtr);
+	else
+		memcpy(valuePtr, DatumGetPointer(value), valueSize);
+
 	HnswPtrStore(base, element->value, valuePtr);
 
 	/* Create a lock for the element */

@@ -712,7 +712,19 @@ HnswInsertTupleOnDisk(Relation index, HnswSupport * support, Datum value, ItemPo
 
 	/* Create an element */
 	element = HnswInitElement(base, heaptid, m, HnswGetMl(m), HnswGetMaxLevel(m), NULL);
-	HnswPtrStore(base, element->value, DatumGetPointer(value));
+
+	if (HnswGetTypeInfo(index)->normalize == l2_normalize)
+	{
+		Vector *vec = DatumGetVector(value);
+		VectorSQ8 *vecSq8 = palloc(VECTOR_SQ8_SIZE(vec->dim));
+
+		QuantizeVector(vec, vecSq8);
+		HnswPtrStore(base, element->value, (char *) vecSq8);
+	}
+	else
+	{
+		HnswPtrStore(base, element->value, DatumGetPointer(value));
+	}
 
 	/* Prevent concurrent inserts when likely updating entry point */
 	if (entryPoint == NULL || element->level > entryPoint->level)

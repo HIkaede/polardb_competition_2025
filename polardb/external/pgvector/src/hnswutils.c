@@ -150,9 +150,14 @@ HnswOptionalProcInfo(Relation index, uint16 procnum)
 void
 HnswInitSupport(HnswSupport * support, Relation index)
 {
+	const HnswTypeInfo *typeInfo;
+
 	support->procinfo = index_getprocinfo(index, 1, HNSW_DISTANCE_PROC);
 	support->collation = index->rd_indcollation[0];
 	support->normprocinfo = HnswOptionalProcInfo(index, HNSW_NORM_PROC);
+
+	typeInfo = HnswGetTypeInfo(index);
+	support->is_sq8 = (typeInfo->normalize == l2_normalize);
 }
 
 /*
@@ -522,6 +527,21 @@ HnswLoadElementFromTuple(HnswElement element, HnswElementTuple etup, bool loadHe
 static inline double
 HnswGetDistance(Datum a, Datum b, HnswSupport * support)
 {
+	if (support->is_sq8)
+	{
+		Vector *va = (Vector *) DatumGetPointer(a);
+		Vector *vb = (Vector *) DatumGetPointer(b);
+		bool a_is_sq8 = va->unused == 1;
+		bool b_is_sq8 = vb->unused == 1;
+
+		if (a_is_sq8 && b_is_sq8)
+			return L2DistanceSQ8((VectorSQ8 *) va, (VectorSQ8 *) vb);
+		else if (a_is_sq8)
+			return L2DistanceSQ8ToVector((VectorSQ8 *) va, vb);
+		else if (b_is_sq8)
+			return L2DistanceSQ8ToVector((VectorSQ8 *) vb, va);
+	}
+
 	return DatumGetFloat8(FunctionCall2Coll(support->procinfo, support->collation, a, b));
 }
 
