@@ -21,10 +21,8 @@ QuantizeVector(Vector * v, VectorSQ8 * out)
 
 	for (i = 1; i < dim; i++)
 	{
-		if (x[i] < min)
-			min = x[i];
-		if (x[i] > max)
-			max = x[i];
+		min = Min(min, x[i]);
+		max = Max(max, x[i]);
 	}
 
 	diff = max - min;

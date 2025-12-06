@@ -552,7 +552,14 @@ InsertTuple(Relation index, Datum *values, bool *isnull, ItemPointer heaptid, Hn
 
 	/* Copy the datum */
 	if (support->is_sq8)
-		QuantizeVector(DatumGetVector(value), (VectorSQ8 *) valuePtr);
+	{
+		Vector *vec = DatumGetVector(value);
+
+		if (vec->unused)
+			memcpy(valuePtr, vec, valueSize);
+		else
+			QuantizeVector(vec, (VectorSQ8 *) valuePtr);
+	}
 	else
 		memcpy(valuePtr, DatumGetPointer(value), valueSize);
 

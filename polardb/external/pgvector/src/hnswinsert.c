@@ -716,10 +716,16 @@ HnswInsertTupleOnDisk(Relation index, HnswSupport * support, Datum value, ItemPo
 	if (support->is_sq8)
 	{
 		Vector *vec = DatumGetVector(value);
-		VectorSQ8 *vecSq8 = palloc(VECTOR_SQ8_SIZE(vec->dim));
 
-		QuantizeVector(vec, vecSq8);
-		HnswPtrStore(base, element->value, (char *) vecSq8);
+		if (vec->unused)
+			HnswPtrStore(base, element->value, (char *) vec);
+		else
+		{
+			VectorSQ8 *vecSq8 = palloc(VECTOR_SQ8_SIZE(vec->dim));
+
+			QuantizeVector(vec, vecSq8);
+			HnswPtrStore(base, element->value, (char *) vecSq8);
+		}
 	}
 	else
 	{
