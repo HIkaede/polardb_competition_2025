@@ -27,7 +27,7 @@ GetScanItems(IndexScanDesc scan, Datum value)
 	/* Get m and entry point */
 	HnswGetMetaPageInfo(index, &m, &entryPoint);
 
-	q->value = value;
+	HnswInitQuery(q, value, &so->support);
 	so->m = m;
 
 	if (entryPoint == NULL)

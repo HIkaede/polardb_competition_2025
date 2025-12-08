@@ -19,6 +19,12 @@
 #include "varatt.h"
 #endif
 
+#if defined(USE_TARGET_CLONES)
+#define HNSW_L2_TARGET_CLONES __attribute__((target_clones("default", "avx2", "avx512f", "fma")))
+#else
+#define HNSW_L2_TARGET_CLONES
+#endif
+
 #if PG_VERSION_NUM < 170000
 static inline uint64
 murmurhash64(uint64 data)
@@ -34,6 +40,53 @@ murmurhash64(uint64 data)
 	return h;
 }
 #endif
+
+/*
+ * Precompute \|x\|^2 for reuse across distance calls
+ */
+HNSW_L2_TARGET_CLONES static float
+L2NormSquaredCached(int dim, const float *x)
+{
+	float		sum = 0.0f;
+
+	for (int i = 0; i < dim; i++)
+		sum += x[i] * x[i];
+
+	return sum;
+}
+
+/*
+ * Compute dot(q, b) and ||b||^2 in one pass
+ */
+HNSW_L2_TARGET_CLONES static void
+L2DotAndNorm(int dim, const float *ax, const float *bx, float *dot, float *norm_b)
+{
+	float		local_dot = 0.0f;
+	float		local_norm = 0.0f;
+
+	for (int i = 0; i < dim; i++)
+	{
+		float		b = bx[i];
+
+		local_dot += ax[i] * b;
+		local_norm += b * b;
+	}
+
+	*dot = local_dot;
+	*norm_b = local_norm;
+}
+
+/* Dot product only, used when the element norm is already cached */
+HNSW_L2_TARGET_CLONES static float
+L2DotOnly(int dim, const float *ax, const float *bx)
+{
+	float		local_dot = 0.0f;
+
+	for (int i = 0; i < dim; i++)
+		local_dot += ax[i] * bx[i];
+
+	return local_dot;
+}
 
 /* TID hash table */
 static uint32
@@ -184,6 +237,40 @@ HnswInitSupport(HnswSupport * support, Relation index)
 }
 
 /*
+ * Initialize query helpers and cache reusable L2 terms
+ */
+void
+HnswInitQuery(HnswQuery *q, Datum value, HnswSupport *support)
+{
+	Vector *v;
+
+	q->value = value;
+	q->x = NULL;
+	q->dim = 0;
+	q->norm2 = 0.0f;
+	q->has_l2 = false;
+
+	if (support->distType != HNSW_DIST_L2 || support->is_sq8)
+		return;
+
+	if (support->procinfo->fn_addr != l2_distance &&
+		support->procinfo->fn_addr != vector_l2_squared_distance)
+		return;
+
+	if (DatumGetPointer(value) == NULL)
+		return;
+
+	if (DatumGetPointer(value) == NULL)
+		return;
+
+	v = (Vector *) DatumGetPointer(value);
+	q->x = v->x;
+	q->dim = v->dim;
+	q->norm2 = L2NormSquaredCached(v->dim, v->x);
+	q->has_l2 = true;
+}
+
+/*
  * Normalize value
  */
 Datum
@@ -285,6 +372,8 @@ HnswInitElement(char *base, ItemPointer heaptid, int m, double ml, int maxLevel,
 	element->deleted = 0;
 	/* Start at one to make it easier to find issues */
 	element->version = 1;
+	element->norm2 = 0.0f;
+	element->norm_computed = false;
 
 	HnswInitNeighbors(base, element, m, allocator);
 
@@ -313,6 +402,8 @@ HnswInitElementFromBlock(BlockNumber blkno, OffsetNumber offno)
 
 	element->blkno = blkno;
 	element->offno = offno;
+	element->norm2 = 0.0f;
+	element->norm_computed = false;
 	HnswPtrStore(base, element->neighbors, (HnswNeighborArrayPtr *) NULL);
 	HnswPtrStore(base, element->value, (Pointer) NULL);
 	return element;
@@ -522,6 +613,8 @@ HnswLoadElementFromTuple(HnswElement element, HnswElementTuple etup, bool loadHe
 	element->neighborPage = ItemPointerGetBlockNumber(&etup->neighbortid);
 	element->neighborOffno = ItemPointerGetOffsetNumber(&etup->neighbortid);
 	element->heaptidsLength = 0;
+	element->norm2 = 0.0f;
+	element->norm_computed = false;
 
 	if (loadHeaptids)
 	{
@@ -611,6 +704,30 @@ HnswGetDistance(Datum a, Datum b, HnswSupport * support)
 }
 
 /*
+ * Calculate distance from query, reusing \|q\|^2 when L2
+ */
+static inline double
+HnswGetDistanceFromQuery(HnswQuery *q, Datum b, HnswSupport *support)
+{
+	if (q->has_l2)
+	{
+		Vector *vb = (Vector *) DatumGetPointer(b);
+		float	dot;
+		float	norm_b;
+
+		if (vb->dim != q->dim)
+			return HnswGetDistance(q->value, b, support);
+
+		L2DotAndNorm(vb->dim, q->x, vb->x, &dot, &norm_b);
+
+		/* \|a-b\|^2 = \|a\|^2 + \|b\|^2 - 2 a\cdot b */
+		return (double) (q->norm2 + norm_b - 2.0f * dot);
+	}
+
+	return HnswGetDistance(q->value, b, support);
+}
+
+/*
  * Load an element and optionally get its distance from q
  */
 static void
@@ -635,7 +752,7 @@ HnswLoadElementImpl(BlockNumber blkno, OffsetNumber offno, double *distance, Hns
 		if (DatumGetPointer(q->value) == NULL)
 			*distance = 0;
 		else
-			*distance = HnswGetDistance(q->value, PointerGetDatum(&etup->data), support);
+			*distance = HnswGetDistanceFromQuery(q, PointerGetDatum(&etup->data), support);
 	}
 
 	/* Load element */
@@ -667,7 +784,31 @@ GetElementDistance(char *base, HnswElement element, HnswQuery * q, HnswSupport *
 {
 	Datum		value = HnswGetValue(base, element);
 
-	return HnswGetDistance(q->value, value, support);
+	if (q->has_l2 && DatumGetPointer(value) != NULL)
+	{
+		Vector *vec = (Vector *) DatumGetPointer(value);
+
+		if (vec->dim == q->dim)
+		{
+			float	norm_b;
+			float	dot;
+
+			if (element->norm_computed)
+				norm_b = element->norm2;
+			else
+			{
+				norm_b = L2NormSquaredCached(vec->dim, vec->x);
+				element->norm2 = norm_b;
+				element->norm_computed = true;
+			}
+
+			dot = L2DotOnly(vec->dim, q->x, vec->x);
+
+			return (double) (q->norm2 + norm_b - 2.0f * dot);
+		}
+	}
+
+	return HnswGetDistanceFromQuery(q, value, support);
 }
 
 /*
@@ -1366,7 +1507,7 @@ HnswFindElementNeighbors(char *base, HnswElement element, HnswElement entryPoint
 	HnswElement skipElement = existing ? element : NULL;
 	bool		inMemory = index == NULL;
 
-	q.value = HnswGetValue(base, element);
+	HnswInitQuery(&q, HnswGetValue(base, element), support);
 
 	/* Precompute hash */
 	if (inMemory)

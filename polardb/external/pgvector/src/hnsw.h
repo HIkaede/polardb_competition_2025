@@ -145,6 +145,8 @@ struct HnswElementData
 	uint8		deleted;
 	uint8		version;
 	uint32		hash;
+	float		norm2;
+	bool		norm_computed;
 	HnswNeighborsPtr neighbors;
 	BlockNumber blkno;
 	OffsetNumber offno;
@@ -273,6 +275,10 @@ typedef struct HnswSupport
 typedef struct HnswQuery
 {
 	Datum		value;
+	const float *x;
+	int			dim;
+	float		norm2;
+	bool		has_l2;
 }			HnswQuery;
 
 typedef struct HnswBuildState
@@ -424,6 +430,7 @@ int			HnswGetM(Relation index);
 int			HnswGetEfConstruction(Relation index);
 FmgrInfo   *HnswOptionalProcInfo(Relation index, uint16 procnum);
 void		HnswInitSupport(HnswSupport * support, Relation index);
+void		HnswInitQuery(HnswQuery *q, Datum value, HnswSupport *support);
 Datum		HnswNormValue(const HnswTypeInfo * typeInfo, Oid collation, Datum value);
 bool		HnswCheckNorm(HnswSupport * support, Datum value);
 Buffer		HnswNewBuffer(Relation index, ForkNumber forkNum);

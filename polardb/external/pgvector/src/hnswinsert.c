@@ -431,7 +431,7 @@ GetUpdateIndex(HnswElement element, HnswElement newElement, float distance, int 
 	{
 		HnswQuery	q;
 
-		q.value = HnswGetValue(base, element);
+		HnswInitQuery(&q, HnswGetValue(base, element), support);
 
 		LoadElementsForInsert(neighbors, &q, &idx, index, support);
 
