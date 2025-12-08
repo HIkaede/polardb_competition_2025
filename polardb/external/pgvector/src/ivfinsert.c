@@ -7,6 +7,7 @@
 #include "storage/bufmgr.h"
 #include "storage/lmgr.h"
 #include "utils/memutils.h"
+#include "sq8utils.h"
 
 /*
  * Find the list that minimizes the distance function
@@ -103,7 +104,15 @@ InsertTuple(Relation index, Datum *values, bool *isnull, ItemPointer heap_tid)
 	originalInsertPage = insertPage;
 
 	/* Form tuple */
-	itup = index_form_tuple(RelationGetDescr(index), &value, isnull);
+	{
+		Vector	   *v = DatumGetVector(value);
+		VectorSQ8	sq8;
+		Datum		datum;
+
+		QuantizeVector(v, &sq8);
+		datum = PointerGetDatum(&sq8);
+		itup = index_form_tuple(RelationGetDescr(index), &datum, isnull);
+	}
 	itup->t_tid = *heap_tid;
 
 	/* Get tuple size */

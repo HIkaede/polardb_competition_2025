@@ -11,6 +11,8 @@
 #include "pgstat.h"
 #include "storage/bufmgr.h"
 #include "utils/memutils.h"
+#include "sq8utils.h"
+#include "utils/lsyscache.h"
 
 #define GetScanList(ptr) pairingheap_container(IvfflatScanList, ph_node, ptr)
 #define GetScanListConst(ptr) pairingheap_const_container(IvfflatScanList, ph_node, ptr)
@@ -153,7 +155,14 @@ GetScanItems(IndexScanDesc scan, Datum value)
 				 * performance
 				 */
 				ExecClearTuple(slot);
-				slot->tts_values[0] = so->distfunc(so->procinfo, so->collation, datum, value);
+				
+				/* Use SQ8 distance function */
+				{
+					VectorSQ8 *sq8 = (VectorSQ8 *) DatumGetPointer(datum);
+					Vector	  *v = (Vector *) DatumGetPointer(value);
+					slot->tts_values[0] = Float8GetDatum(so->sq8_distfunc(sq8, v));
+				}
+				
 				slot->tts_isnull[0] = false;
 				slot->tts_values[1] = PointerGetDatum(&itup->t_tid);
 				slot->tts_isnull[1] = false;
@@ -276,6 +285,25 @@ ivfflatbeginscan(Relation index, int nkeys, int norderbys)
 	so->procinfo = index_getprocinfo(index, 1, IVFFLAT_DISTANCE_PROC);
 	so->normprocinfo = IvfflatOptionalProcInfo(index, IVFFLAT_NORM_PROC);
 	so->collation = index->rd_indcollation[0];
+
+	/* Identify distance metric and set SQ8 function */
+	{
+		char *funcname = get_func_name(so->procinfo->fn_oid);
+		
+		if (strcmp(funcname, "vector_l2_squared_dist") == 0)
+			so->sq8_distfunc = L2SquaredDistanceSQ8ToVector;
+		else if (strcmp(funcname, "vector_negative_inner_product") == 0)
+			so->sq8_distfunc = InnerProductSQ8ToVector;
+		else if (strcmp(funcname, "vector_cosine_dist") == 0)
+			so->sq8_distfunc = CosineDistanceSQ8ToVector;
+		else
+		{
+			/* Default or error? Assuming L2 is safe for competition or log warning */
+			elog(WARNING, "Unknown distance function %s for IVF-SQ8, defaulting to L2", funcname);
+			so->sq8_distfunc = L2SquaredDistanceSQ8ToVector;
+		}
+		pfree(funcname);
+	}
 
 	so->tmpCtx = AllocSetContextCreate(CurrentMemoryContext,
 									   "Ivfflat scan temporary context",

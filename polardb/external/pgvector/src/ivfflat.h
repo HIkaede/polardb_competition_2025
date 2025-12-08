@@ -12,6 +12,7 @@
 #include "utils/sampling.h"
 #include "utils/tuplesort.h"
 #include "vector.h"
+#include "sq8utils.h"
 
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
@@ -280,6 +281,7 @@ typedef struct IvfflatScanOpaqueData
 	FmgrInfo   *normprocinfo;
 	Oid			collation;
 	Datum		(*distfunc) (FmgrInfo *flinfo, Oid collation, Datum arg1, Datum arg2);
+	float		(*sq8_distfunc) (VectorSQ8 * a, Vector * b);
 
 	/* Lists */
 	pairingheap *listQueue;

@@ -19,6 +19,7 @@
 #include "tcop/tcopprot.h"
 #include "utils/memutils.h"
 #include "vector.h"
+#include "sq8utils.h"
 
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
@@ -288,15 +289,31 @@ InsertTuples(Relation index, IvfflatBuildState * buildstate, ForkNumber forkNum)
 		while (list == i)
 		{
 			/* Check for free space */
-			Size		itemsz = MAXALIGN(IndexTupleSize(itup));
+			Size		itemsz;
+			IndexTuple	newitup;
+			Datum		datum;
+			bool		isnull;
+			Vector	   *v;
+			VectorSQ8	sq8;
+
+			datum = index_getattr(itup, 1, tupdesc, &isnull);
+			v = DatumGetVector(datum);
+			QuantizeVector(v, &sq8);
+
+			datum = PointerGetDatum(&sq8);
+			newitup = index_form_tuple(tupdesc, &datum, &isnull);
+			newitup->t_tid = itup->t_tid;
+
+			itemsz = MAXALIGN(IndexTupleSize(newitup));
 
 			if (PageGetFreeSpace(page) < itemsz)
 				IvfflatAppendPage(index, &buf, &page, &state, forkNum);
 
 			/* Add the item */
-			if (PageAddItem(page, (Item) itup, itemsz, InvalidOffsetNumber, false, false) == InvalidOffsetNumber)
+			if (PageAddItem(page, (Item) newitup, itemsz, InvalidOffsetNumber, false, false) == InvalidOffsetNumber)
 				elog(ERROR, "failed to add index item to \"%s\"", RelationGetRelationName(index));
 
+			pfree(newitup);
 			pfree(itup);
 
 			pgstat_progress_update_param(PROGRESS_CREATEIDX_TUPLES_DONE, ++inserted);
