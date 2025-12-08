@@ -447,10 +447,17 @@ ComputeCenters(IvfflatBuildState * buildstate)
 
 		if (buildstate->samples->length < buildstate->lists)
 		{
+			/* Auto-tune lists to avoid K-means failure with little data */
+			int newLists = buildstate->samples->length;
+			if (newLists < 1)
+				newLists = 1;
+
 			ereport(NOTICE,
-					(errmsg("ivfflat index created with little data"),
-					 errdetail("This will cause low recall."),
-					 errhint("Drop the index until the table has more data.")));
+					(errmsg("ivfflat index: auto-tuning lists from %d to %d due to limited data",
+							buildstate->lists, newLists)));
+
+			buildstate->lists = newLists;
+			buildstate->centers->maxlen = newLists;
 		}
 	}
 
