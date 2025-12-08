@@ -2,6 +2,7 @@
 #include "sq8utils.h"
 #include "halfvec.h"
 #include <math.h>
+#include <immintrin.h>
 
 #if defined(USE_TARGET_CLONES)
 #define VECTOR_TARGET_CLONES __attribute__((target_clones("default", "avx2", "avx512f", "fma")))
@@ -16,10 +17,25 @@ QuantizeVector(Vector * v, VectorSQ8 * out)
 	float	   *x = v->x;
 	float		min = x[0];
 	float		max = x[0];
-	float		diff;
+	float		diff, scale;
 	int			i;
+	__m512		min_vec = _mm512_set1_ps(min);
+	__m512		max_vec = _mm512_set1_ps(max);
+	__m512		temp_vec, scale_vec;
+	__m512i		i32_vec;
+	__m128i		result_vec;
 
-	for (i = 1; i < dim; i++)
+	for (i = 1; i <= dim - 16; i += 16)
+	{
+		temp_vec = _mm512_loadu_ps(x + i);
+
+		min_vec = _mm512_min_ps(min_vec, temp_vec);
+		max_vec = _mm512_max_ps(max_vec, temp_vec);
+	}
+	min = _mm512_reduce_min_ps(min_vec);
+	max = _mm512_reduce_max_ps(max_vec);
+
+	for (; i < dim; i++)
 	{
 		min = Min(min, x[i]);
 		max = Max(max, x[i]);
@@ -34,16 +50,24 @@ QuantizeVector(Vector * v, VectorSQ8 * out)
 
 	if (diff == 0)
 	{
-		for (i = 0; i < dim; i++)
-			out->data[i] = 0;
+		memset(&out->data[0], 0, dim * sizeof(uint8));
+		return;
 	}
-	else
-	{
-		float		inv_diff = 1.0f / diff;
 
-		for (i = 0; i < dim; i++)
-			out->data[i] = (uint8) ((x[i] - min) * inv_diff * 255.0f);
+	scale = 255.0f / diff;
+	min = -min * scale;
+	min_vec = _mm512_set1_ps(min);
+	scale_vec = _mm512_set1_ps(scale);
+	for (i = 0; i <= dim - 16; i += 16)
+	{
+		temp_vec = _mm512_loadu_ps(x + i);
+		temp_vec = _mm512_fmadd_ps(temp_vec, scale_vec, min_vec);
+		i32_vec = _mm512_cvtps_epi32(temp_vec);
+		result_vec = _mm512_cvtusepi32_epi8(i32_vec);
+		_mm_storeu_si128((__m128i *) &out->data[i], result_vec);
 	}
+	for (; i < dim; i++)
+		out->data[i] = (uint8) (x[i] * scale + min);
 }
 
 VECTOR_TARGET_CLONES static float

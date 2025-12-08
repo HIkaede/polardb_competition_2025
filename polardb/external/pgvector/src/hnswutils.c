@@ -14,6 +14,7 @@
 #include "utils/datum.h"
 #include "utils/memdebug.h"
 #include "utils/rel.h"
+#include <immintrin.h>
 
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
@@ -44,12 +45,22 @@ murmurhash64(uint64 data)
 /*
  * Precompute \|x\|^2 for reuse across distance calls
  */
-HNSW_L2_TARGET_CLONES static float
+static float
 L2NormSquaredCached(int dim, const float *x)
 {
 	float		sum = 0.0f;
+	int 		i;
+	__m512		sum_vec = _mm512_setzero_ps();
+	__m512		x_vec;
 
-	for (int i = 0; i < dim; i++)
+	for (i = 0; i <= dim - 16; i += 16)
+	{
+		x_vec = _mm512_loadu_ps(x + i);
+		sum_vec = _mm512_fmadd_ps(x_vec, x_vec, sum_vec);
+	}
+	sum = _mm512_reduce_add_ps(sum_vec);
+
+	for (; i < dim; i++)
 		sum += x[i] * x[i];
 
 	return sum;
@@ -58,13 +69,28 @@ L2NormSquaredCached(int dim, const float *x)
 /*
  * Compute dot(q, b) and ||b||^2 in one pass
  */
-HNSW_L2_TARGET_CLONES static void
+static void
 L2DotAndNorm(int dim, const float *ax, const float *bx, float *dot, float *norm_b)
 {
 	float		local_dot = 0.0f;
 	float		local_norm = 0.0f;
+	__m512		a_vec, b_vec;
+	__m512		dot_vec = _mm512_setzero_ps();
+	__m512		norm_vec = _mm512_setzero_ps();
+	int			i;
 
-	for (int i = 0; i < dim; i++)
+	for (i = 0; i <= dim - 16; i += 16)
+	{
+		a_vec = _mm512_loadu_ps(ax + i);
+		b_vec = _mm512_loadu_ps(bx + i);
+
+		dot_vec = _mm512_fmadd_ps(a_vec, b_vec, dot_vec);
+		norm_vec = _mm512_fmadd_ps(b_vec, b_vec, norm_vec);
+	}
+	local_dot = _mm512_reduce_add_ps(dot_vec);
+	local_norm = _mm512_reduce_add_ps(norm_vec);
+
+	for (; i < dim; i++)
 	{
 		float		b = bx[i];
 
@@ -77,12 +103,24 @@ L2DotAndNorm(int dim, const float *ax, const float *bx, float *dot, float *norm_
 }
 
 /* Dot product only, used when the element norm is already cached */
-HNSW_L2_TARGET_CLONES static float
+static float
 L2DotOnly(int dim, const float *ax, const float *bx)
 {
 	float		local_dot = 0.0f;
+	__m512		a_vec, b_vec;
+	__m512		dot_vec = _mm512_setzero_ps();
+	int			i;
 
-	for (int i = 0; i < dim; i++)
+	for (i = 0; i <= dim - 16; i += 16)
+	{
+		a_vec = _mm512_loadu_ps(ax + i);
+		b_vec = _mm512_loadu_ps(bx + i);
+
+		dot_vec = _mm512_fmadd_ps(a_vec, b_vec, dot_vec);
+	}
+	local_dot = _mm512_reduce_add_ps(dot_vec);
+
+	for (; i < dim; i++)
 		local_dot += ax[i] * bx[i];
 
 	return local_dot;
