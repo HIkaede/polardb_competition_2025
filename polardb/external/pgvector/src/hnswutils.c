@@ -815,12 +815,122 @@ HnswLoadElement(HnswElement element, double *distance, HnswQuery * q, Relation i
 }
 
 /*
+ * SQ8 helpers with precomputed scale (diff/255) to save repeated FP ops
+ */
+static inline float
+L2SquaredDistanceSQ8ToVectorCached(VectorSQ8 *a, float scale_a, Vector *b)
+{
+	float		sum = 0.0;
+
+	for (int i = 0; i < a->dim; i++)
+	{
+		float		val_a = a->min + (float) a->data[i] * scale_a;
+		float		diff = val_a - b->x[i];
+
+		sum += diff * diff;
+	}
+
+	return sum;
+}
+
+static inline float
+InnerProductSQ8ToVectorCached(VectorSQ8 *a, float scale_a, Vector *b)
+{
+	float		sum = 0.0;
+
+	for (int i = 0; i < a->dim; i++)
+	{
+		float		val_a = a->min + (float) a->data[i] * scale_a;
+
+		sum += val_a * b->x[i];
+	}
+
+	return sum;
+}
+
+static inline float
+CosineDistanceSQ8ToVectorCached(VectorSQ8 *a, float scale_a, Vector *b)
+{
+	float		dot = 0.0;
+	float		norm_a = 0.0;
+	float		norm_b = 0.0;
+	float		similarity;
+
+	for (int i = 0; i < a->dim; i++)
+	{
+		float		val_a = a->min + (float) a->data[i] * scale_a;
+		float		val_b = b->x[i];
+
+		dot += val_a * val_b;
+		norm_a += val_a * val_a;
+		norm_b += val_b * val_b;
+	}
+
+	similarity = dot / (sqrtf(norm_a) * sqrtf(norm_b));
+
+	if (similarity > 1)
+		similarity = 1.0;
+	else if (similarity < -1)
+		similarity = -1.0;
+
+	return 1.0f - similarity;
+}
+
+/*
  * Get the distance for an element
  */
 static double
 GetElementDistance(char *base, HnswElement element, HnswQuery * q, HnswSupport * support)
 {
 	Datum		value = HnswGetValue(base, element);
+
+	/*
+	 * When using SQ8 during build (in-memory search), reuse the cached scale
+	 * factor stored in the element to avoid recomputing diff/255 for every
+	 * distance evaluation. This mirrors the query-time norm reuse but is
+	 * applied on the build path where each candidate may be compared many
+	 * times.
+	 */
+	if (support->is_sq8 && DatumGetPointer(value) != NULL)
+	{
+		VectorSQ8 *vecSq8 = (VectorSQ8 *) DatumGetPointer(value);
+		float		scale;
+
+		/* Cache scale = diff / 255 once per element */
+		if (!element->norm_computed)
+		{
+			element->norm2 = vecSq8->diff / 255.0f;
+			element->norm_computed = true;
+		}
+
+		scale = element->norm2;
+
+		if (support->distType == HNSW_DIST_L2)
+		{
+			Vector *qvec = (Vector *) DatumGetPointer(q->value);
+
+			if (qvec != NULL && qvec->dim == vecSq8->dim)
+				return L2SquaredDistanceSQ8ToVectorCached(vecSq8, scale, qvec);
+		}
+		else if (support->distType == HNSW_DIST_IP || support->distType == HNSW_DIST_NEG_IP)
+		{
+			Vector *qvec = (Vector *) DatumGetPointer(q->value);
+			double	ip;
+
+			if (qvec != NULL && qvec->dim == vecSq8->dim)
+			{
+				ip = InnerProductSQ8ToVectorCached(vecSq8, scale, qvec);
+				return support->distType == HNSW_DIST_IP ? ip : -ip;
+			}
+		}
+		else if (support->distType == HNSW_DIST_COSINE)
+		{
+			Vector *qvec = (Vector *) DatumGetPointer(q->value);
+
+			if (qvec != NULL && qvec->dim == vecSq8->dim)
+				return CosineDistanceSQ8ToVectorCached(vecSq8, scale, qvec);
+		}
+	}
 
 	if (q->has_l2 && DatumGetPointer(value) != NULL)
 	{
