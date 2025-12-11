@@ -161,6 +161,7 @@ hnswrescan(IndexScanDesc scan, ScanKey keys, int nkeys, ScanKey orderbys, int no
 	/* v and discarded are allocated in tmpCtx */
 	so->v.tids = NULL;
 	so->discarded = NULL;
+	so->q_sq8 = NULL;		/* Reset cached quantized query vector */
 	so->tuples = 0;
 	so->previousDistance = -get_float8_infinity();
 	MemoryContextReset(so->tmpCtx);
@@ -209,6 +210,36 @@ hnswgettuple(IndexScanDesc scan, ScanDirection dir)
 
 		/* Get scan value */
 		value = GetScanValue(scan);
+
+		/* Precompute quantized query vector for SQ8 indexes */
+		if (so->support.is_sq8 && PointerIsValid(DatumGetPointer(value)))
+		{
+			Vector	   *vec = DatumGetVector(value);
+
+			/* Check if already quantized */
+			if (vec->unused == 1)
+			{
+				/* Already quantized, just cache it */
+				so->q_sq8 = (VectorSQ8 *) vec;
+			}
+			else
+			{
+				/* Quantize and cache in tmpCtx so it persists across GetScanItems */
+				MemoryContext quantCtx = MemoryContextSwitchTo(so->tmpCtx);
+
+				so->q_sq8 = (VectorSQ8 *) palloc(VECTOR_SQ8_SIZE(vec->dim));
+				QuantizeVector(vec, so->q_sq8);
+
+				MemoryContextSwitchTo(quantCtx);
+
+				/* Use the quantized version as query value */
+				value = PointerGetDatum(so->q_sq8);
+			}
+		}
+		else
+		{
+			so->q_sq8 = NULL;
+		}
 
 		/*
 		 * Get a shared lock. This allows vacuum to ensure no in-flight scans

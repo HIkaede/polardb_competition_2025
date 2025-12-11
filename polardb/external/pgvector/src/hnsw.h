@@ -382,6 +382,7 @@ typedef struct HnswScanOpaqueData
 	visited_hash v;
 	pairingheap *discarded;
 	HnswQuery	q;
+	VectorSQ8  *q_sq8;		/* Cached quantized query vector for SQ8 indexes */
 	int			m;
 	int64		tuples;
 	double		previousDistance;

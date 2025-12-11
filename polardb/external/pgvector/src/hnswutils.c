@@ -550,6 +550,10 @@ HnswLoadElementFromTuple(HnswElement element, HnswElementTuple etup, bool loadHe
 static inline double
 HnswGetDistance(Datum a, Datum b, HnswSupport * support)
 {
+	/* Treat NULL query or index vectors as zero distance to match existing behavior */
+	if (DatumGetPointer(a) == NULL || DatumGetPointer(b) == NULL)
+		return 0;
+
 	if (support->is_sq8)
 	{
 		Vector *va = (Vector *) DatumGetPointer(a);
@@ -564,9 +568,8 @@ HnswGetDistance(Datum a, Datum b, HnswSupport * support)
 					case 3:
 						return L2SquaredDistanceSQ8((VectorSQ8 *) va, (VectorSQ8 *) vb);
 					case 1:
-						return L2SquaredDistanceSQ8ToVector((VectorSQ8 *) va, vb);
 					case 2:
-						return L2SquaredDistanceSQ8ToVector((VectorSQ8 *) vb, va);
+						elog(ERROR, "mixed SQ8 and non-SQ8 vectors are not supported for L2 distance");
 				}
 				break;
 			case HNSW_DIST_IP:

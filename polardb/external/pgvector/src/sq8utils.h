@@ -10,8 +10,10 @@ typedef struct VectorSQ8
 	int32		vl_len_;		/* varlena header (do not touch directly!) */
 	int16		dim;			/* number of dimensions */
 	int16		unused;			/* reserved for future use, always zero */
-	float		min;
-	float		diff;
+	float		min;			/* min value in original vector */
+	float		scale;			/* (max - min) / 255 */
+	float		term_a;			/* precomputed ||A||^2 for distance calculation */
+	int32		sum_q_u8;		/* sum of uint8 quantized values (0-255) */
 	uint8		data[FLEXIBLE_ARRAY_MEMBER];
 }			VectorSQ8;
 
@@ -20,7 +22,7 @@ typedef struct VectorSQ8
 /* AVX-512 VNNI optimized structures for variable dimensions */
 #define VNNI_BLOCK_SIZE 64      /* AVX-512 register processes 64 bytes at a time */
 #define MIN_DIM_FOR_VNNI 64     /* Minimum dimension to use VNNI optimization */
-#define MAX_PHYSICAL_DIM 2048   /* Maximum supported physical dimension */
+#define MAX_PHYSICAL_DIM 256    /* Maximum supported physical dimension */
 #define ALIGN_64 __attribute__((aligned(64)))
 
 /* Calculate physical dimension (rounded up to VNNI_BLOCK_SIZE) */
@@ -37,7 +39,7 @@ typedef struct VectorSQ8_DB
 	float		scale;			/* (max - min) / 255 */
 	float		term_a;			/* precomputed ||A||^2 for distance calculation */
 	int32_t		sum_q_u8;		/* sum of original uint8 quantized values (0-255) */
-	ALIGN_64 int8_t	data[MAX_PHYSICAL_DIM];  /* signed int8 data with padding zeros */
+	ALIGN_64	int8_t	data[MAX_PHYSICAL_DIM];  /* signed int8 data with padding zeros */
 }			VectorSQ8_DB;
 
 #define VECTOR_SQ8_DB_SIZE(logical_dim)		(offsetof(VectorSQ8_DB, data) + PHYSICAL_DIM_FOR(logical_dim))
@@ -52,7 +54,7 @@ typedef struct VectorSQ8_Query
 	float		term_b;			/* computed ||B||^2 */
 	int32_t		sum_q_u8;		/* sum of uint8 values */
 	int32_t		offset_correction;  /* 128 * sum_q_u8 for VNNI correction */
-	ALIGN_64 uint8_t	data[MAX_PHYSICAL_DIM];  /* unsigned uint8 data with padding zeros */
+	uint8_t*	data;  /* unsigned uint8 data with padding zeros */
 }			VectorSQ8_Query;
 
 /* Original functions */
