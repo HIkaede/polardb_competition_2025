@@ -335,14 +335,14 @@ L2SquaredDistanceSQ8(VectorSQ8 * a, VectorSQ8 * b)
 {
 	int			dim = a->dim;
 	float 		mixed, dist_sq;
+	int			physical_dim = PHYSICAL_DIM_FOR(dim);
 
-	if (dim >= MIN_DIM_FOR_VNNI)
+	if (dim >= MIN_DIM_FOR_VNNI && physical_dim <= MAX_PHYSICAL_DIM)
 	{
 		VectorSQ8_DB db_vec;
 		VectorSQ8_Query query_vec;
 		int			i;
-		int			physical_dim = PHYSICAL_DIM_FOR(dim);
-
+		
 		/* Prepare database vector (convert uint8 to int8 with -128 offset) */
 		for (i = 0; i < dim; i++)
 			db_vec.data[i] = (int8_t) (a->data[i] ^ 0x80);
@@ -370,7 +370,7 @@ L2SquaredDistanceSQ8(VectorSQ8 * a, VectorSQ8 * b)
 		return L2SquaredDistanceVNNI(&db_vec, &query_vec);
 	}
 
-	/* Scalar fallback for small dimensions (< 64) or when VNNI not available
+	/* Scalar fallback for dimension (< 64 or > 256) or when VNNI not available
 	* Use the formula: D^2 = ||A||^2 + ||B||^2 - 2(A·B)
 	* where ||A||^2 and ||B||^2 are precomputed as term_a
 	*/
