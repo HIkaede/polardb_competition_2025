@@ -12,7 +12,7 @@ REGRESS = $(patsubst test/sql/%.sql,%,$(TESTS))
 REGRESS_OPTS = --inputdir=test --load-extension=$(EXTENSION)
 
 # To compile for portability, run: make OPTFLAGS=""
-OPTFLAGS = -march=native
+OPTFLAGS = -march=native -mavx512f -mavx512vnni
 
 # Mac ARM doesn't always support -march=native
 ifeq ($(shell uname -s), Darwin)
@@ -31,7 +31,7 @@ endif
 # - GCC (needs -ftree-vectorize OR -O3) - https://gcc.gnu.org/projects/tree-ssa/vectorization.html
 # - Clang (could use pragma instead) - https://llvm.org/docs/Vectorizers.html
 PG_CFLAGS += $(OPTFLAGS) -O2 -ftree-vectorize -fassociative-math -fno-signed-zeros -fno-trapping-math -Wno-error=declaration-after-statement -std=c17
-
+PG_CPPFLAGS += $(OPTFLAGS) -O2 -ftree-vectorize -fassociative-math -fno-signed-zeros -fno-trapping-math -Wno-error=declaration-after-statement
 # Debug GCC auto-vectorization
 # PG_CFLAGS += -fopt-info-vec
 
