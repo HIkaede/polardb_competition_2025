@@ -83,6 +83,9 @@
 /* 2 * M connections for ground layer */
 #define HnswGetLayerM(m, layer) (layer == 0 ? (m) * 2 : (m))
 
+/* Patience limit for adaptive early stopping in search */
+#define HNSW_SEARCH_PATIENCE 30
+
 /* Optimal ML from paper */
 #define HnswGetMl(m) (1 / log(m))
 

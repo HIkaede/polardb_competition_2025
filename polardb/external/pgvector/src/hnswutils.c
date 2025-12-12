@@ -917,6 +917,8 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 	HnswUnvisited *unvisited = palloc(lm * sizeof(HnswUnvisited));
 	int			unvisitedLength;
 	bool		inMemory = index == NULL;
+	int			patience_limit = HNSW_SEARCH_PATIENCE;
+	int			steps_without_improvement = 0;
 
 	if (v == NULL)
 	{
@@ -971,8 +973,13 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 		HnswSearchCandidate *c = HnswGetSearchCandidate(c_node, pairingheap_remove_first(C));
 		HnswSearchCandidate *f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
 		HnswElement cElement;
+		bool		result_updated = false;
 
 		if (c->distance > f->distance)
+			break;
+
+		/* Patience-based early stopping: exit if stuck in local optimum */
+		if (steps_without_improvement >= patience_limit)
 			break;
 
 		cElement = HnswPtrAccess(base, c->element);
@@ -1034,6 +1041,7 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 			e = HnswInitSearchCandidate(base, eElement, eDistance);
 			pairingheap_add(C, &e->c_node);
 			pairingheap_add(W, &e->w_node);
+			result_updated = true;
 
 			/*
 			 * Do not count elements being deleted towards ef when vacuuming.
@@ -1054,6 +1062,12 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 				}
 			}
 		}
+
+		/* Update patience based on whether result set was updated */
+		if (result_updated)
+			steps_without_improvement = 0;
+		else
+			steps_without_improvement++;
 	}
 
 	/* Add each element of W to w */
@@ -1229,9 +1243,7 @@ SelectNeighbors(char *base, List *c, int lm, HnswSupport * support, bool *closer
 	/* Cached value can only be used in future if sorted deterministically */
 	*closerSet = sortCandidates;
 
-	/* Keep pruned connections */
-	while (wdoff < wdlen && list_length(r) < lm)
-		r = lappend(r, wd[wdoff++]);
+	/* Strict heuristic: Do not fill remaining slots with discarded candidates */
 
 	/* Return pruned for update connections */
 	if (pruned != NULL)
