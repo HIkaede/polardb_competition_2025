@@ -275,6 +275,7 @@ typedef struct HnswSupport
 	FmgrInfo   *normprocinfo;
 	Oid			collation;
 	bool		is_sq8;
+	bool		is_halfvec;
 	HnswDistType distType;
 }			HnswSupport;
 

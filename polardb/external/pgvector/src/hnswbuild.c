@@ -492,7 +492,12 @@ InsertTuple(Relation index, Datum *values, bool *isnull, ItemPointer heaptid, Hn
 
 	/* Get datum size */
 	if (support->is_sq8)
-		valueSize = VECTOR_SQ8_SIZE(DatumGetVector(value)->dim);
+	{
+		if (support->is_halfvec)
+			valueSize = VECTOR_SQ8_SIZE(DatumGetHalfVector(value)->dim);
+		else
+			valueSize = VECTOR_SQ8_SIZE(DatumGetVector(value)->dim);
+	}
 	else
 		valueSize = VARSIZE_ANY(DatumGetPointer(value));
 
@@ -553,12 +558,25 @@ InsertTuple(Relation index, Datum *values, bool *isnull, ItemPointer heaptid, Hn
 	/* Copy the datum */
 	if (support->is_sq8)
 	{
-		Vector *vec = DatumGetVector(value);
+		if (support->is_halfvec)
+		{
+			HalfVector *hvec = DatumGetHalfVector(value);
 
-		if (vec->unused)
-			memcpy(valuePtr, vec, valueSize);
+			/* HalfVector uses unused field similarly - check if already quantized */
+			if (hvec->unused)
+				memcpy(valuePtr, hvec, valueSize);
+			else
+				QuantizeHalfVector(hvec, (VectorSQ8 *) valuePtr);
+		}
 		else
-			QuantizeVector(vec, (VectorSQ8 *) valuePtr);
+		{
+			Vector *vec = DatumGetVector(value);
+
+			if (vec->unused)
+				memcpy(valuePtr, vec, valueSize);
+			else
+				QuantizeVector(vec, (VectorSQ8 *) valuePtr);
+		}
 	}
 	else
 		memcpy(valuePtr, DatumGetPointer(value), valueSize);

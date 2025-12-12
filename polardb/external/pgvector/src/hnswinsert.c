@@ -716,16 +716,34 @@ HnswInsertTupleOnDisk(Relation index, HnswSupport * support, Datum value, ItemPo
 
 	if (support->is_sq8)
 	{
-		Vector *vec = DatumGetVector(value);
+		if (support->is_halfvec)
+		{
+			HalfVector *hvec = DatumGetHalfVector(value);
 
-		if (vec->unused)
-			HnswPtrStore(base, element->value, (char *) vec);
+			/* HalfVector uses unused field similarly - check if already quantized */
+			if (hvec->unused)
+				HnswPtrStore(base, element->value, (char *) hvec);
+			else
+			{
+				VectorSQ8 *vecSq8 = palloc(VECTOR_SQ8_SIZE(hvec->dim));
+
+				QuantizeHalfVector(hvec, vecSq8);
+				HnswPtrStore(base, element->value, (char *) vecSq8);
+			}
+		}
 		else
 		{
-			VectorSQ8 *vecSq8 = palloc(VECTOR_SQ8_SIZE(vec->dim));
+			Vector *vec = DatumGetVector(value);
 
-			QuantizeVector(vec, vecSq8);
-			HnswPtrStore(base, element->value, (char *) vecSq8);
+			if (vec->unused)
+				HnswPtrStore(base, element->value, (char *) vec);
+			else
+			{
+				VectorSQ8 *vecSq8 = palloc(VECTOR_SQ8_SIZE(vec->dim));
+
+				QuantizeVector(vec, vecSq8);
+				HnswPtrStore(base, element->value, (char *) vecSq8);
+			}
 		}
 	}
 	else

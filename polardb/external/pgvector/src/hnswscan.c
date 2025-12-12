@@ -216,26 +216,53 @@ hnswgettuple(IndexScanDesc scan, ScanDirection dir)
 		/* Precompute quantized query vector for SQ8 indexes */
 		if (so->support.is_sq8 && PointerIsValid(DatumGetPointer(value)))
 		{
-			Vector	   *vec = DatumGetVector(value);
-
-			/* Check if already quantized */
-			if (vec->unused == 1)
+			if (so->support.is_halfvec)
 			{
-				/* Already quantized, just cache it */
-				so->q_sq8 = (VectorSQ8 *) vec;
+				HalfVector *hvec = DatumGetHalfVector(value);
+
+				/* Check if already quantized */
+				if (hvec->unused == 1)
+				{
+					/* Already quantized, just cache it */
+					so->q_sq8 = (VectorSQ8 *) hvec;
+				}
+				else
+				{
+					/* Quantize and cache in tmpCtx so it persists across GetScanItems */
+					MemoryContext quantCtx = MemoryContextSwitchTo(so->tmpCtx);
+
+					so->q_sq8 = (VectorSQ8 *) palloc(VECTOR_SQ8_SIZE(hvec->dim));
+					QuantizeHalfVector(hvec, so->q_sq8);
+
+					MemoryContextSwitchTo(quantCtx);
+
+					/* Use the quantized version as query value */
+					value = PointerGetDatum(so->q_sq8);
+				}
 			}
 			else
 			{
-				/* Quantize and cache in tmpCtx so it persists across GetScanItems */
-				MemoryContext quantCtx = MemoryContextSwitchTo(so->tmpCtx);
+				Vector	   *vec = DatumGetVector(value);
 
-				so->q_sq8 = (VectorSQ8 *) palloc(VECTOR_SQ8_SIZE(vec->dim));
-				QuantizeVector(vec, so->q_sq8);
+				/* Check if already quantized */
+				if (vec->unused == 1)
+				{
+					/* Already quantized, just cache it */
+					so->q_sq8 = (VectorSQ8 *) vec;
+				}
+				else
+				{
+					/* Quantize and cache in tmpCtx so it persists across GetScanItems */
+					MemoryContext quantCtx = MemoryContextSwitchTo(so->tmpCtx);
 
-				MemoryContextSwitchTo(quantCtx);
+					so->q_sq8 = (VectorSQ8 *) palloc(VECTOR_SQ8_SIZE(vec->dim));
+					QuantizeVector(vec, so->q_sq8);
 
-				/* Use the quantized version as query value */
-				value = PointerGetDatum(so->q_sq8);
+					MemoryContextSwitchTo(quantCtx);
+
+					/* Use the quantized version as query value */
+					value = PointerGetDatum(so->q_sq8);
+				}
 			}
 		}
 		else

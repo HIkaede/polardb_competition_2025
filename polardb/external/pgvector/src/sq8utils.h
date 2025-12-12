@@ -3,6 +3,7 @@
 
 #include "postgres.h"
 #include "vector.h"
+#include "halfvec.h"
 #include <stdint.h>
 
 typedef struct VectorSQ8
@@ -70,5 +71,11 @@ float CosineDistanceSQ8ToVector(VectorSQ8 * a, Vector * b);
 void QuantizeVectorDB(Vector * v, VectorSQ8_DB * out);
 void PrepareQueryVector(Vector * v, VectorSQ8_Query * out);
 float L2SquaredDistanceVNNI(const VectorSQ8_DB * db, const VectorSQ8_Query * query);
+
+/* HalfVector quantization functions */
+void QuantizeHalfVector(HalfVector * v, VectorSQ8 * out);
+float L2SquaredDistanceSQ8ToHalfVector(VectorSQ8 * a, HalfVector * b);
+float InnerProductSQ8ToHalfVector(VectorSQ8 * a, HalfVector * b);
+float CosineDistanceSQ8ToHalfVector(VectorSQ8 * a, HalfVector * b);
 
 #endif

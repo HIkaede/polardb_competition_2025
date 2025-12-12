@@ -1,6 +1,7 @@
 #include "postgres.h"
 #include "sq8utils.h"
 #include "halfvec.h"
+#include "halfutils.h"
 #include <math.h>
 #include <string.h>
 #include <immintrin.h>
@@ -522,6 +523,256 @@ CosineDistanceSQ8ToVector(VectorSQ8 * a, Vector * b)
 	{
 		float		val_a = a->min + (float) a->data[i] * a->scale;
 		float		val_b = b->x[i];
+
+		dot += val_a * val_b;
+		norm_b += val_b * val_b;
+	}
+
+	/* Use precomputed norm_a (term_a) */
+	similarity = dot / (sqrtf(a->term_a) * sqrtf(norm_b));
+
+	/* Keep in range */
+	if (similarity > 1)
+		similarity = 1.0;
+	else if (similarity < -1)
+		similarity = -1.0;
+
+	return 1.0f - similarity;
+}
+
+/*
+ * QuantizeHalfVector - Quantize a HalfVector to VectorSQ8
+ *
+ * Similar to QuantizeVector but works with half-precision floats
+ */
+VECTOR_TARGET_CLONES void
+QuantizeHalfVector(HalfVector * v, VectorSQ8 * out)
+{
+	int			dim = v->dim;
+	float		min, max;
+	float		diff;
+	float		scale;
+	int			i;
+	int64_t		sum_q_u8 = 0;
+	int64_t		sum_q_sq = 0;
+
+	/* Convert first element to float and initialize min/max */
+	min = max = HalfToFloat4(v->x[0]);
+
+	/* Find min and max */
+	for (i = 1; i < dim; i++)
+	{
+		float val = HalfToFloat4(v->x[i]);
+		min = Min(min, val);
+		max = Max(max, val);
+	}
+
+	diff = max - min;
+	scale = (diff == 0.0f) ? 0.0f : (diff / 255.0f);
+
+	out->dim = dim;
+	out->unused = 1;
+	out->min = min;
+	out->scale = scale;
+	SET_VARSIZE(out, VECTOR_SQ8_SIZE(dim));
+
+	/* Quantize and accumulate statistics */
+	if (diff == 0)
+	{
+		for (i = 0; i < dim; i++)
+		{
+			out->data[i] = 0;
+			sum_q_u8 += 0;
+			sum_q_sq += 0;
+		}
+	}
+	else
+	{
+		float		inv_diff = 1.0f / diff;
+
+		for (i = 0; i < dim; i++)
+		{
+			float val = HalfToFloat4(v->x[i]);
+			uint8		q_u8 = (uint8) ((val - min) * inv_diff * 255.0f);
+
+			out->data[i] = q_u8;
+			sum_q_u8 += q_u8;
+			sum_q_sq += (int64_t) q_u8 * q_u8;
+		}
+	}
+
+	/* Precompute term_a = ||A||^2 using the formula:
+	 * ||A||^2 = dim * min^2 + scale^2 * sum(q^2) + 2 * min * scale * sum(q)
+	 */
+	out->sum_q_u8 = (int32) sum_q_u8;
+	out->term_a = (float) dim * min * min +
+		scale * scale * (float) sum_q_sq +
+		2.0f * min * scale * (float) sum_q_u8;
+}
+
+/*
+ * L2SquaredDistanceSQ8ToHalfVector - Distance between SQ8 and HalfVector
+ *
+ * Uses the expanded formula: D^2 = ||A||^2 + ||B||^2 - 2(A·B)
+ * Where:
+ * - ||A||^2 = term_a (precomputed in VectorSQ8)
+ * - ||B||^2 = sum(b[i]^2)
+ * - A·B = dim * min_a * mean_b + min_a * sum(b) + scale_a * sum(q_a * b)
+ *
+ * For dimensions >= 64, uses VNNI by quantizing HalfVector to SQ8.
+ */
+float
+L2SquaredDistanceSQ8ToHalfVector(VectorSQ8 * a, HalfVector * b)
+{
+	int			dim = a->dim;
+	int			physical_dim = PHYSICAL_DIM_FOR(dim);
+	int			i;
+
+	/* VNNI path: quantize HalfVector and use optimized VNNI distance */
+	if (dim >= MIN_DIM_FOR_VNNI && physical_dim <= MAX_PHYSICAL_DIM)
+	{
+		VectorSQ8_DB db_vec;
+		VectorSQ8_Query query_vec;
+		float		min_b, max_b, diff_b, scale_b;
+		int64_t		sum_q_b = 0;
+		int64_t		sum_q_b_sq = 0;
+		uint8_t		q_data[MAX_PHYSICAL_DIM];
+
+		/* Find min and max of HalfVector */
+		min_b = max_b = HalfToFloat4(b->x[0]);
+		for (i = 1; i < dim; i++)
+		{
+			float val = HalfToFloat4(b->x[i]);
+			if (val < min_b) min_b = val;
+			if (val > max_b) max_b = val;
+		}
+
+		diff_b = max_b - min_b;
+		scale_b = (diff_b == 0.0f) ? 0.0f : (diff_b / 255.0f);
+
+		/* Quantize HalfVector to uint8 */
+		if (diff_b == 0.0f)
+		{
+			for (i = 0; i < dim; i++)
+			{
+				q_data[i] = 128;
+				sum_q_b += 128;
+				sum_q_b_sq += 128 * 128;
+			}
+		}
+		else
+		{
+			float inv_diff = 255.0f / diff_b;
+			for (i = 0; i < dim; i++)
+			{
+				float val = HalfToFloat4(b->x[i]);
+				int q = (int)((val - min_b) * inv_diff + 0.5f);
+				if (q < 0) q = 0;
+				else if (q > 255) q = 255;
+				q_data[i] = (uint8_t)q;
+				sum_q_b += q;
+				sum_q_b_sq += q * q;
+			}
+		}
+
+		/* Pad remaining bytes */
+		memset(&q_data[dim], 0, physical_dim - dim);
+
+		/* Prepare database vector (SQ8 a) */
+		for (i = 0; i < dim; i++)
+			db_vec.data[i] = (int8_t)(a->data[i] ^ 0x80);
+		memset(&db_vec.data[dim], 0, physical_dim - dim);
+
+		db_vec.dim = dim;
+		db_vec.min_val = a->min;
+		db_vec.scale = a->scale;
+		db_vec.sum_q_u8 = a->sum_q_u8;
+		db_vec.term_a = a->term_a;
+
+		/* Prepare query vector (quantized HalfVector b) */
+		query_vec.dim = dim;
+		query_vec.min_val = min_b;
+		query_vec.scale = scale_b;
+		query_vec.sum_q_u8 = (int32_t)sum_q_b;
+		query_vec.term_b = (float)dim * min_b * min_b +
+			scale_b * scale_b * (float)sum_q_b_sq +
+			2.0f * min_b * scale_b * (float)sum_q_b;
+		query_vec.offset_correction = 128 * (int32_t)sum_q_b;
+		query_vec.data = q_data;
+
+		return L2SquaredDistanceVNNI(&db_vec, &query_vec);
+	}
+
+	/* Scalar fallback using expanded formula: D^2 = ||A||^2 + ||B||^2 - 2(A·B) */
+	{
+		float		norm_b_sq = 0.0f;
+		float		sum_b = 0.0f;
+		float		sum_qa_b = 0.0f;
+		float		dot_ab;
+		float		dist_sq;
+
+		/* Compute ||B||^2, sum(b), and sum(q_a * b) in one pass */
+		for (i = 0; i < dim; i++)
+		{
+			float val_b = HalfToFloat4(b->x[i]);
+			norm_b_sq += val_b * val_b;
+			sum_b += val_b;
+			sum_qa_b += (float)a->data[i] * val_b;
+		}
+
+		/*
+		 * Compute A·B using the formula:
+		 * A·B = sum(a[i] * b[i])
+		 *     = sum((min_a + scale_a * q_a[i]) * b[i])
+		 *     = min_a * sum(b) + scale_a * sum(q_a * b)
+		 */
+		dot_ab = a->min * sum_b + a->scale * sum_qa_b;
+
+		/* D^2 = ||A||^2 + ||B||^2 - 2(A·B) */
+		dist_sq = a->term_a + norm_b_sq - 2.0f * dot_ab;
+
+		return (dist_sq > 0.0f) ? dist_sq : 0.0f;
+	}
+}
+
+/*
+ * InnerProductSQ8ToHalfVector - Inner product between SQ8 and HalfVector
+ */
+float
+InnerProductSQ8ToHalfVector(VectorSQ8 * a, HalfVector * b)
+{
+	float		sum = 0.0;
+	int			i;
+
+	/* Use precomputed scale from VectorSQ8 */
+	for (i = 0; i < a->dim; i++)
+	{
+		float		val_a = a->min + (float) a->data[i] * a->scale;
+		float		val_b = HalfToFloat4(b->x[i]);
+		sum += val_a * val_b;
+	}
+
+	return sum;
+}
+
+/*
+ * CosineDistanceSQ8ToHalfVector - Cosine distance between SQ8 and HalfVector
+ *
+ * Uses precomputed term_a (norm squared) from VectorSQ8
+ */
+float
+CosineDistanceSQ8ToHalfVector(VectorSQ8 * a, HalfVector * b)
+{
+	float		dot = 0.0;
+	float		norm_b = 0.0;
+	int			i;
+	float		similarity;
+
+	/* Use precomputed scale from VectorSQ8 */
+	for (i = 0; i < a->dim; i++)
+	{
+		float		val_a = a->min + (float) a->data[i] * a->scale;
+		float		val_b = HalfToFloat4(b->x[i]);
 
 		dot += val_a * val_b;
 		norm_b += val_b * val_b;

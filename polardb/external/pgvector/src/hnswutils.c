@@ -164,6 +164,14 @@ extern Datum inner_product(PG_FUNCTION_ARGS);
 extern Datum vector_negative_inner_product(PG_FUNCTION_ARGS);
 extern Datum cosine_distance(PG_FUNCTION_ARGS);
 
+/* HalfVec distance functions */
+extern Datum halfvec_l2_distance(PG_FUNCTION_ARGS);
+extern Datum halfvec_l2_squared_distance(PG_FUNCTION_ARGS);
+extern Datum halfvec_inner_product(PG_FUNCTION_ARGS);
+extern Datum halfvec_negative_inner_product(PG_FUNCTION_ARGS);
+extern Datum halfvec_cosine_distance(PG_FUNCTION_ARGS);
+extern Datum halfvec_l2_normalize(PG_FUNCTION_ARGS);
+
 /*
  * Init support functions
  */
@@ -177,13 +185,28 @@ HnswInitSupport(HnswSupport * support, Relation index)
 	support->normprocinfo = HnswOptionalProcInfo(index, HNSW_NORM_PROC);
 
 	typeInfo = HnswGetTypeInfo(index);
+
+	/* Check for Vector type SQ8 support */
 	support->is_sq8 = (typeInfo->normalize == l2_normalize) &&
 					  (support->procinfo->fn_addr == l2_distance ||
 					   support->procinfo->fn_addr == vector_l2_squared_distance ||
 					   support->procinfo->fn_addr == inner_product ||
 					   support->procinfo->fn_addr == vector_negative_inner_product ||
 					   support->procinfo->fn_addr == cosine_distance);
+	support->is_halfvec = false;
 
+	/* Check for HalfVector type SQ8 support */
+	if (!support->is_sq8 && typeInfo->normalize == halfvec_l2_normalize)
+	{
+		support->is_sq8 = (support->procinfo->fn_addr == halfvec_l2_distance ||
+						   support->procinfo->fn_addr == halfvec_l2_squared_distance ||
+						   support->procinfo->fn_addr == halfvec_inner_product ||
+						   support->procinfo->fn_addr == halfvec_negative_inner_product ||
+						   support->procinfo->fn_addr == halfvec_cosine_distance);
+		support->is_halfvec = support->is_sq8;
+	}
+
+	/* Determine distance type for Vector */
 	if (support->procinfo->fn_addr == l2_distance ||
 		support->procinfo->fn_addr == vector_l2_squared_distance)
 		support->distType = HNSW_DIST_L2;
@@ -192,6 +215,16 @@ HnswInitSupport(HnswSupport * support, Relation index)
 	else if (support->procinfo->fn_addr == vector_negative_inner_product)
 		support->distType = HNSW_DIST_NEG_IP;
 	else if (support->procinfo->fn_addr == cosine_distance)
+		support->distType = HNSW_DIST_COSINE;
+	/* Determine distance type for HalfVector */
+	else if (support->procinfo->fn_addr == halfvec_l2_distance ||
+			 support->procinfo->fn_addr == halfvec_l2_squared_distance)
+		support->distType = HNSW_DIST_L2;
+	else if (support->procinfo->fn_addr == halfvec_inner_product)
+		support->distType = HNSW_DIST_IP;
+	else if (support->procinfo->fn_addr == halfvec_negative_inner_product)
+		support->distType = HNSW_DIST_NEG_IP;
+	else if (support->procinfo->fn_addr == halfvec_cosine_distance)
 		support->distType = HNSW_DIST_COSINE;
 	else
 		support->distType = HNSW_DIST_OTHER;
@@ -570,57 +603,122 @@ HnswGetDistance(Datum a, Datum b, HnswSupport * support)
 
 	if (support->is_sq8)
 	{
+		/*
+		 * For both Vector and HalfVector, the VectorSQ8 format uses unused=1 to mark
+		 * quantized data. The mask logic works the same way:
+		 * - mask = 0: both are original (Vector or HalfVector)
+		 * - mask = 1: only va is SQ8
+		 * - mask = 2: only vb is SQ8
+		 * - mask = 3: both are SQ8
+		 */
 		Vector *va = (Vector *) DatumGetPointer(a);
 		Vector *vb = (Vector *) DatumGetPointer(b);
 		int mask = va->unused | (vb->unused << 1);
 
-		switch (support->distType)
+		if (support->is_halfvec)
 		{
-			case HNSW_DIST_L2:
-				switch (mask)
-				{
-					case 3:
-						return L2SquaredDistanceSQ8((VectorSQ8 *) va, (VectorSQ8 *) vb);
-					case 1:
-					case 2:
-						elog(ERROR, "mixed SQ8 and non-SQ8 vectors are not supported for L2 distance");
-				}
-				break;
-			case HNSW_DIST_IP:
-				switch (mask)
-				{
-					case 3:
-						return InnerProductSQ8((VectorSQ8 *) va, (VectorSQ8 *) vb);
-					case 1:
-						return InnerProductSQ8ToVector((VectorSQ8 *) va, vb);
-					case 2:
-						return InnerProductSQ8ToVector((VectorSQ8 *) vb, va);
-				}
-				break;
-			case HNSW_DIST_NEG_IP:
-				switch (mask)
-				{
-					case 3:
-						return -InnerProductSQ8((VectorSQ8 *) va, (VectorSQ8 *) vb);
-					case 1:
-						return -InnerProductSQ8ToVector((VectorSQ8 *) va, vb);
-					case 2:
-						return -InnerProductSQ8ToVector((VectorSQ8 *) vb, va);
-				}
-				break;
-			case HNSW_DIST_COSINE:
-				switch (mask)
-				{
-					case 3:
-						return CosineDistanceSQ8((VectorSQ8 *) va, (VectorSQ8 *) vb);
-					case 1:
-						return CosineDistanceSQ8ToVector((VectorSQ8 *) va, vb);
-					case 2:
-						return CosineDistanceSQ8ToVector((VectorSQ8 *) vb, va);
-				}
-				break;
-			default:
-				break;
+			/* HalfVector SQ8 distance calculations */
+			switch (support->distType)
+			{
+				case HNSW_DIST_L2:
+					switch (mask)
+					{
+						case 3:
+							return L2SquaredDistanceSQ8((VectorSQ8 *) va, (VectorSQ8 *) vb);
+						case 1:
+							return L2SquaredDistanceSQ8ToHalfVector((VectorSQ8 *) va, (HalfVector *) vb);
+						case 2:
+							return L2SquaredDistanceSQ8ToHalfVector((VectorSQ8 *) vb, (HalfVector *) va);
+					}
+					break;
+				case HNSW_DIST_IP:
+					switch (mask)
+					{
+						case 3:
+							return InnerProductSQ8((VectorSQ8 *) va, (VectorSQ8 *) vb);
+						case 1:
+							return InnerProductSQ8ToHalfVector((VectorSQ8 *) va, (HalfVector *) vb);
+						case 2:
+							return InnerProductSQ8ToHalfVector((VectorSQ8 *) vb, (HalfVector *) va);
+					}
+					break;
+				case HNSW_DIST_NEG_IP:
+					switch (mask)
+					{
+						case 3:
+							return -InnerProductSQ8((VectorSQ8 *) va, (VectorSQ8 *) vb);
+						case 1:
+							return -InnerProductSQ8ToHalfVector((VectorSQ8 *) va, (HalfVector *) vb);
+						case 2:
+							return -InnerProductSQ8ToHalfVector((VectorSQ8 *) vb, (HalfVector *) va);
+					}
+					break;
+				case HNSW_DIST_COSINE:
+					switch (mask)
+					{
+						case 3:
+							return CosineDistanceSQ8((VectorSQ8 *) va, (VectorSQ8 *) vb);
+						case 1:
+							return CosineDistanceSQ8ToHalfVector((VectorSQ8 *) va, (HalfVector *) vb);
+						case 2:
+							return CosineDistanceSQ8ToHalfVector((VectorSQ8 *) vb, (HalfVector *) va);
+					}
+					break;
+				default:
+					break;
+			}
+		}
+		else
+		{
+			/* Vector SQ8 distance calculations */
+			switch (support->distType)
+			{
+				case HNSW_DIST_L2:
+					switch (mask)
+					{
+						case 3:
+							return L2SquaredDistanceSQ8((VectorSQ8 *) va, (VectorSQ8 *) vb);
+						case 1:
+						case 2:
+							elog(ERROR, "mixed SQ8 and non-SQ8 vectors are not supported for L2 distance");
+					}
+					break;
+				case HNSW_DIST_IP:
+					switch (mask)
+					{
+						case 3:
+							return InnerProductSQ8((VectorSQ8 *) va, (VectorSQ8 *) vb);
+						case 1:
+							return InnerProductSQ8ToVector((VectorSQ8 *) va, vb);
+						case 2:
+							return InnerProductSQ8ToVector((VectorSQ8 *) vb, va);
+					}
+					break;
+				case HNSW_DIST_NEG_IP:
+					switch (mask)
+					{
+						case 3:
+							return -InnerProductSQ8((VectorSQ8 *) va, (VectorSQ8 *) vb);
+						case 1:
+							return -InnerProductSQ8ToVector((VectorSQ8 *) va, vb);
+						case 2:
+							return -InnerProductSQ8ToVector((VectorSQ8 *) vb, va);
+					}
+					break;
+				case HNSW_DIST_COSINE:
+					switch (mask)
+					{
+						case 3:
+							return CosineDistanceSQ8((VectorSQ8 *) va, (VectorSQ8 *) vb);
+						case 1:
+							return CosineDistanceSQ8ToVector((VectorSQ8 *) va, vb);
+						case 2:
+							return CosineDistanceSQ8ToVector((VectorSQ8 *) vb, va);
+					}
+					break;
+				default:
+					break;
+			}
 		}
 	}
 
