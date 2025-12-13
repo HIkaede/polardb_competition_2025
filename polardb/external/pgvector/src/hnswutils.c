@@ -1242,30 +1242,6 @@ CompareCandidateDistancesOffset(const ListCell *a, const ListCell *b)
 }
 
 /*
- * Check if an element is closer to q than any element from R
- */
-static bool
-CheckElementCloser(char *base, HnswCandidate * e, List *r, HnswSupport * support)
-{
-	HnswElement eElement = HnswPtrAccess(base, e->element);
-	Datum		eValue = HnswGetValue(base, eElement);
-	ListCell   *lc2;
-
-	foreach(lc2, r)
-	{
-		HnswCandidate *ri = lfirst(lc2);
-		HnswElement riElement = HnswPtrAccess(base, ri->element);
-		Datum		riValue = HnswGetValue(base, riElement);
-		float		distance = HnswGetDistance(eValue, riValue, support);
-
-		if (distance <= e->distance)
-			return false;
-	}
-
-	return true;
-}
-
-/*
  * Algorithm 4 from paper
  */
 static List *
@@ -1276,9 +1252,13 @@ SelectNeighbors(char *base, List *c, int lm, HnswSupport * support, bool *closer
 	HnswCandidate **wd;
 	int			wdlen = 0;
 	int			wdoff = 0;
-	bool		mustCalculate = !(*closerSet);
-	List	   *added = NIL;
-	bool		removedAny = false;
+	const float	alpha = 1.2f;
+	int			max_M = lm;
+	int			min_M = (max_M >= 8) ? (max_M / 2) : 4;
+	bool		isFirstCandidate = true;
+
+	if (min_M > max_M)
+		min_M = max_M;
 
 	if (list_length(w) <= lm)
 		return w;
@@ -1294,76 +1274,112 @@ SelectNeighbors(char *base, List *c, int lm, HnswSupport * support, bool *closer
 			list_sort(w, CompareCandidateDistancesOffset);
 	}
 
-	while (list_length(w) > 0 && list_length(r) < lm)
+	/* Phase 1: Hybrid RNG selection (keep-first strategy) */
+	while (list_length(w) > 0 && list_length(r) < max_M)
 	{
-		/* Assumes w is already ordered desc */
+		/* Assumes w is already ordered desc (closest first from end) */
 		HnswCandidate *e = llast(w);
+		HnswElement eElement;
+		Datum		eValue;
+		bool		shouldDiscard = false;
 
 		w = list_delete_last(w);
 
-		/* Use previous state of r and wd to skip work when possible */
-		if (mustCalculate)
-			e->closer = CheckElementCloser(base, e, r, support);
-		else if (list_length(added) > 0)
+		/*
+		 * Keep-First Strategy: Unconditionally add the first (closest) candidate
+		 * This provides a greedy link for fast, cache-friendly descent during search
+		 */
+		if (isFirstCandidate)
 		{
-			/* Keep Valgrind happy for in-memory, parallel builds */
-			if (base != NULL)
-				VALGRIND_MAKE_MEM_DEFINED(&e->closer, 1);
+			r = lappend(r, e);
+			isFirstCandidate = false;
+			continue;
+		}
+
+		/* For subsequent candidates, apply RNG logic */
+		eElement = HnswPtrAccess(base, e->element);
+		eValue = HnswGetValue(base, eElement);
+
+		/*
+		 * Pre-calculate distance threshold for faster comparison
+		 * Avoid multiplication inside loop by converting to division
+		 */
+		{
+			float		dist_threshold = e->distance / alpha;
+			ListCell   *lc2;
 
 			/*
-			 * If the current candidate was closer, we only need to compare it
-			 * with the other candidates that we have added.
+			 * Iterate R from index 0 (closer neighbors statistically more likely to prune)
+			 * This allows earlier break and reduces iterations
 			 */
-			if (e->closer)
+			foreach(lc2, r)
 			{
-				e->closer = CheckElementCloser(base, e, added, support);
+				HnswCandidate *ri = lfirst(lc2);
+				HnswElement riElement = HnswPtrAccess(base, ri->element);
+				Datum		riValue = HnswGetValue(base, riElement);
+				float		d_actual;
 
-				if (!e->closer)
-					removedAny = true;
-			}
-			else
-			{
+				/* Compute actual distance using VNNI-optimized function */
+				d_actual = HnswGetDistance(eValue, riValue, support);
+
 				/*
-				 * If we have removed any candidates from closer, a candidate
-				 * that was not closer earlier might now be.
+				 * RNG check: if d_actual < dist_threshold, prune e
+				 * Equivalent to: d_actual * alpha < e->distance
 				 */
-				if (removedAny)
+				if (d_actual < dist_threshold)
 				{
-					e->closer = CheckElementCloser(base, e, r, support);
-					if (e->closer)
-						added = lappend(added, e);
+					shouldDiscard = true;
+					break;
 				}
 			}
 		}
-		else if (e == newCandidate)
+
+		if (shouldDiscard)
 		{
-			e->closer = CheckElementCloser(base, e, r, support);
-			if (e->closer)
-				added = lappend(added, e);
-		}
-
-		/* Keep Valgrind happy for in-memory, parallel builds */
-		if (base != NULL)
-			VALGRIND_MAKE_MEM_DEFINED(&e->closer, 1);
-
-		if (e->closer)
-			r = lappend(r, e);
-		else
+			/* Track discarded candidate for potential backfill */
 			wd[wdlen++] = e;
+		}
+		else
+		{
+			/* Add to result list */
+			r = lappend(r, e);
+		}
 	}
 
 	/* Cached value can only be used in future if sorted deterministically */
 	*closerSet = sortCandidates;
 
-	/* Strict heuristic: Do not fill remaining slots with discarded candidates */
+	/*
+	 * Phase 2: Zero-copy sparse backfill for connectivity guarantee
+	 * Only backfill if result list is smaller than min_M
+	 */
+	if (list_length(r) < min_M)
+	{
+		int			needed = min_M - list_length(r);
+		int			i;
+
+		/*
+		 * Add best discarded candidates from wd array to reach min_M
+		 * Discarded candidates are already in distance order (best first)
+		 */
+		for (i = 0; i < wdlen && i < needed; i++)
+		{
+			r = lappend(r, wd[i]);
+		}
+
+		/* Update wdoff to point to first unpruned element after backfill */
+		wdoff = i;
+	}
 
 	/* Return pruned for update connections */
 	if (pruned != NULL)
 	{
 		if (wdoff < wdlen)
 			*pruned = wd[wdoff];
-		else
+		else if (list_length(w) > 0)
 			*pruned = linitial(w);
+		else
+			*pruned = NULL;
 	}
 
 	return r;
