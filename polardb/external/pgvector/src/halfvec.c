@@ -555,6 +555,44 @@ halfvec_l2_distance(PG_FUNCTION_ARGS)
 }
 
 /*
+ * Get the L2 squared distance between half vectors with early exit
+ */
+float
+HalfVectorL2SquaredDistanceLimit(int dim, half *ax, half *bx, float limit)
+{
+	float		distance = 0.0;
+	int			i = 0;
+
+	/*
+	 * We don't use the dispatch mechanism for this specific function yet.
+	 * Simple loop allows compiler to auto-vectorize where possible, 
+	 * though early exit might hinder it slightly.
+	 * Check limit every 32 dimensions.
+	 */
+	for (; i <= dim - 32; i += 32)
+	{
+		for (int j = 0; j < 32; j++)
+		{
+			float		diff = HalfToFloat4(ax[i + j]) - HalfToFloat4(bx[i + j]);
+
+			distance += diff * diff;
+		}
+
+		if (distance >= limit)
+			return distance;
+	}
+
+	for (; i < dim; i++)
+	{
+		float		diff = HalfToFloat4(ax[i]) - HalfToFloat4(bx[i]);
+
+		distance += diff * diff;
+	}
+
+	return distance;
+}
+
+/*
  * Get the L2 squared distance between half vectors
  */
 FUNCTION_PREFIX PG_FUNCTION_INFO_V1(halfvec_l2_squared_distance);

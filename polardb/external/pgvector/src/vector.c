@@ -562,6 +562,36 @@ VectorL2SquaredDistance(int dim, float *ax, float *bx)
 	return distance;
 }
 
+VECTOR_TARGET_CLONES float
+VectorL2SquaredDistanceLimit(int dim, float *ax, float *bx, float limit)
+{
+	float		distance = 0.0;
+	int			i = 0;
+
+	/* Process in blocks to allow vectorization and early exit */
+	for (; i <= dim - 32; i += 32)
+	{
+		for (int j = 0; j < 32; j++)
+		{
+			float		diff = ax[i + j] - bx[i + j];
+
+			distance += diff * diff;
+		}
+
+		if (distance >= limit)
+			return distance;
+	}
+
+	for (; i < dim; i++)
+	{
+		float		diff = ax[i] - bx[i];
+
+		distance += diff * diff;
+	}
+
+	return distance;
+}
+
 /*
  * Get the L2 distance between vectors
  */
