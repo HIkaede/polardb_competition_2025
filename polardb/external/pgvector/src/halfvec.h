@@ -66,6 +66,5 @@ typedef struct HalfVector
 }			HalfVector;
 
 HalfVector *InitHalfVector(int dim);
-float		HalfVectorL2SquaredDistanceLimit(int dim, half *ax, half *bx, float limit);
 
 #endif

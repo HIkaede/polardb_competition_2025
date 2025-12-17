@@ -595,46 +595,11 @@ HnswLoadElementFromTuple(HnswElement element, HnswElementTuple etup, bool loadHe
  * Calculate the distance between values
  */
 static inline double
-HnswGetDistance(Datum a, Datum b, HnswSupport * support, double *maxDistance)
+HnswGetDistance(Datum a, Datum b, HnswSupport * support)
 {
 	/* Treat NULL query or index vectors as zero distance to match existing behavior */
 	if (DatumGetPointer(a) == NULL || DatumGetPointer(b) == NULL)
 		return 0;
-
-	if (support->distType == HNSW_DIST_L2 && maxDistance != NULL && !support->is_sq8)
-	{
-		float		limit = *maxDistance;
-		float		res;
-		bool		use_sqrt = false;
-
-		if (support->is_halfvec)
-		{
-			HalfVector *va = (HalfVector *) DatumGetPointer(a);
-			HalfVector *vb = (HalfVector *) DatumGetPointer(b);
-			use_sqrt = (support->procinfo->fn_addr == halfvec_l2_distance);
-
-			if (use_sqrt)
-				limit = limit * limit;
-
-			res = HalfVectorL2SquaredDistanceLimit(va->dim, va->x, vb->x, limit);
-		}
-		else
-		{
-			Vector	   *va = (Vector *) DatumGetPointer(a);
-			Vector	   *vb = (Vector *) DatumGetPointer(b);
-			use_sqrt = (support->procinfo->fn_addr == l2_distance);
-
-			if (use_sqrt)
-				limit = limit * limit;
-
-			res = VectorL2SquaredDistanceLimit(va->dim, va->x, vb->x, limit);
-		}
-
-		if (use_sqrt)
-			return sqrt(res);
-		else
-			return res;
-	}
 
 	if (support->is_sq8)
 	{
@@ -785,7 +750,7 @@ HnswLoadElementImpl(BlockNumber blkno, OffsetNumber offno, double *distance, Hns
 		if (DatumGetPointer(q->value) == NULL)
 			*distance = 0;
 		else
-			*distance = HnswGetDistance(q->value, PointerGetDatum(&etup->data), support, maxDistance);
+			*distance = HnswGetDistance(q->value, PointerGetDatum(&etup->data), support);
 	}
 
 	/* Load element */
@@ -813,11 +778,11 @@ HnswLoadElement(HnswElement element, double *distance, HnswQuery * q, Relation i
  * Get the distance for an element
  */
 static double
-GetElementDistance(char *base, HnswElement element, HnswQuery * q, HnswSupport * support, double *maxDistance)
+GetElementDistance(char *base, HnswElement element, HnswQuery * q, HnswSupport * support)
 {
 	Datum		value = HnswGetValue(base, element);
 
-	return HnswGetDistance(q->value, value, support, maxDistance);
+	return HnswGetDistance(q->value, value, support);
 }
 
 /*
@@ -843,7 +808,7 @@ HnswEntryCandidate(char *base, HnswElement entryPoint, HnswQuery * q, Relation i
 	double		distance;
 
 	if (inMemory)
-		distance = GetElementDistance(base, entryPoint, q, support, NULL);
+		distance = GetElementDistance(base, entryPoint, q, support);
 	else
 		HnswLoadElement(entryPoint, &distance, q, index, support, loadVec, NULL);
 
@@ -1152,7 +1117,7 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 			if (inMemory)
 			{
 				eElement = unvisited[i].element;
-				eDistance = GetElementDistance(base, eElement, q, support, alwaysAdd || discarded != NULL ? NULL : &f->distance);
+				eDistance = GetElementDistance(base, eElement, q, support);
 			}
 			else
 			{
@@ -1285,14 +1250,13 @@ CheckElementCloser(char *base, HnswCandidate * e, List *r, HnswSupport * support
 	HnswElement eElement = HnswPtrAccess(base, e->element);
 	Datum		eValue = HnswGetValue(base, eElement);
 	ListCell   *lc2;
-	double		limit = e->distance;
 
 	foreach(lc2, r)
 	{
 		HnswCandidate *ri = lfirst(lc2);
 		HnswElement riElement = HnswPtrAccess(base, ri->element);
 		Datum		riValue = HnswGetValue(base, riElement);
-		float		distance = HnswGetDistance(eValue, riValue, support, &limit);
+		float		distance = HnswGetDistance(eValue, riValue, support);
 
 		if (distance <= e->distance)
 			return false;
