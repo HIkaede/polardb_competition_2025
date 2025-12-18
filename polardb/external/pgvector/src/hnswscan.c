@@ -58,7 +58,7 @@ ResumeScanItems(IndexScanDesc scan)
 	int			batch_size = hnsw_ef_search;
 	int			patience = HnswGetPatience(index);
 
-	if (pairingheap_is_empty(so->discarded))
+	if (HnswDiscardedHeapIsEmpty(so->discarded))
 		return NIL;
 
 	/* Get next batch of candidates */
@@ -66,10 +66,10 @@ ResumeScanItems(IndexScanDesc scan)
 	{
 		HnswSearchCandidate *sc;
 
-		if (pairingheap_is_empty(so->discarded))
+		if (HnswDiscardedHeapIsEmpty(so->discarded))
 			break;
 
-		sc = HnswGetSearchCandidate(w_node, pairingheap_remove_first(so->discarded));
+		sc = HnswDiscardedHeapRemoveFirst(so->discarded);
 
 		ep = lappend(ep, sc);
 	}
@@ -307,11 +307,11 @@ hnswgettuple(IndexScanDesc scan, ScanDirection dir)
 			/* Reached max number of tuples or memory limit */
 			if (so->tuples >= hnsw_max_scan_tuples || MemoryContextMemAllocated(so->tmpCtx, false) > so->maxMemory)
 			{
-				if (pairingheap_is_empty(so->discarded))
+				if (HnswDiscardedHeapIsEmpty(so->discarded))
 					break;
 
 				/* Return remaining tuples */
-				so->w = lappend(so->w, HnswGetSearchCandidate(w_node, pairingheap_remove_first(so->discarded)));
+				so->w = lappend(so->w, HnswDiscardedHeapRemoveFirst(so->discarded));
 			}
 			else
 			{
