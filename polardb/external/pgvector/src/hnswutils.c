@@ -786,197 +786,6 @@ GetElementDistance(char *base, HnswElement element, HnswQuery * q, HnswSupport *
 }
 
 /*
- * Simple binary heap for HnswSearchCandidate*
- * Comparator must return >0 when a has higher priority than b
- */
-typedef int (*HnswBHComparator)(struct HnswSearchCandidate *, struct HnswSearchCandidate *);
-
-typedef struct BinaryHeap
-{
-	struct HnswSearchCandidate **arr;
-	int size;
-	int cap;
-	HnswBHComparator cmp;
-	MemoryContext ctx;
-} BinaryHeap;
-
-static inline void
-bh_swap(struct HnswSearchCandidate **a, struct HnswSearchCandidate **b)
-{
-	struct HnswSearchCandidate *t = *a;
-	*a = *b;
-	*b = t;
-}
-
-static BinaryHeap *
-BinaryHeapCreateInternal(HnswBHComparator cmp)
-{
-	MemoryContext ctx = CurrentMemoryContext;
-	BinaryHeap *h = (BinaryHeap *) palloc(sizeof(BinaryHeap));
-	h->size = 0;
-	h->cap = 64;
-	h->cmp = cmp;
-	h->ctx = ctx;
-	h->arr = (struct HnswSearchCandidate **) palloc(sizeof(struct HnswSearchCandidate *) * h->cap);
-	return h;
-}
-
-static inline bool
-BinaryHeapIsEmpty(BinaryHeap *h)
-{
-	return h->size == 0;
-}
-
-static inline void
-BinaryHeapEnsureCap(BinaryHeap *h)
-{
-	if (h->size < h->cap)
-		return;
-	h->cap *= 2;
-	h->arr = (struct HnswSearchCandidate **) repalloc(h->arr, sizeof(struct HnswSearchCandidate *) * h->cap);
-}
-
-static void
-BinaryHeapSiftUp(BinaryHeap *h, int idx)
-{
-	while (idx > 0)
-	{
-		int parent = (idx - 1) >> 1;
-		if (h->cmp(h->arr[idx], h->arr[parent]) > 0)
-		{
-			bh_swap(&h->arr[idx], &h->arr[parent]);
-			idx = parent;
-		}
-		else
-			break;
-	}
-}
-
-static void
-BinaryHeapSiftDown(BinaryHeap *h, int idx)
-{
-	for (;;)
-	{
-		int left = (idx << 1) + 1;
-		int right = left + 1;
-		int best = idx;
-
-		if (left < h->size && h->cmp(h->arr[left], h->arr[best]) > 0)
-			best = left;
-		if (right < h->size && h->cmp(h->arr[right], h->arr[best]) > 0)
-			best = right;
-		if (best == idx)
-			break;
-		bh_swap(&h->arr[idx], &h->arr[best]);
-		idx = best;
-	}
-}
-
-static inline void
-BinaryHeapAdd(BinaryHeap *h, struct HnswSearchCandidate *e)
-{
-	BinaryHeapEnsureCap(h);
-	h->arr[h->size] = e;
-	BinaryHeapSiftUp(h, h->size);
-	h->size++;
-}
-
-static inline struct HnswSearchCandidate *
-BinaryHeapFirst(BinaryHeap *h)
-{
-	if (h->size == 0)
-		return NULL;
-	return h->arr[0];
-}
-
-static inline struct HnswSearchCandidate *
-BinaryHeapRemoveFirst(BinaryHeap *h)
-{
-	if (h->size == 0)
-		return NULL;
-	struct HnswSearchCandidate *top = h->arr[0];
-	h->size--;
-	if (h->size > 0)
-	{
-		h->arr[0] = h->arr[h->size];
-		BinaryHeapSiftDown(h, 0);
-	}
-	return top;
-}
-
-static inline void
-BinaryHeapFree(BinaryHeap *h)
-{
-	if (h == NULL)
-		return;
-	pfree(h->arr);
-	pfree(h);
-}
-
-/* Binary heap comparators (higher return => higher priority) */
-static int BNCompareNearestCandidates(struct HnswSearchCandidate *a, struct HnswSearchCandidate *b)
-{
-	if (a->distance < b->distance) return 1;
-	if (a->distance > b->distance) return -1;
-	return 0;
-}
-
-static int BNCompareFurthestCandidates(struct HnswSearchCandidate *a, struct HnswSearchCandidate *b)
-{
-	if (a->distance < b->distance) return -1;
-	if (a->distance > b->distance) return 1;
-	return 0;
-}
-
-static int BNCompareNearestDiscardedCandidates(struct HnswSearchCandidate *a, struct HnswSearchCandidate *b)
-{
-	if (a->distance < b->distance) return 1;
-	if (a->distance > b->distance) return -1;
-	return 0;
-}
-
-/* Discarded heap wrappers exposed via hnsw.h */
-typedef struct DiscardedHeap
-{
-	BinaryHeap *heap;
-} DiscardedHeap;
-
-void *HnswDiscardedHeapCreate(void)
-{
-	DiscardedHeap *dh = (DiscardedHeap *) palloc(sizeof(DiscardedHeap));
-	dh->heap = BinaryHeapCreateInternal(BNCompareNearestDiscardedCandidates);
-	return (void *) dh;
-}
-
-void HnswDiscardedHeapAdd(void *heap, struct HnswSearchCandidate *e)
-{
-	DiscardedHeap *dh = (DiscardedHeap *) heap;
-	BinaryHeapAdd(dh->heap, e);
-}
-
-bool HnswDiscardedHeapIsEmpty(void *heap)
-{
-	DiscardedHeap *dh = (DiscardedHeap *) heap;
-	return BinaryHeapIsEmpty(dh->heap);
-}
-
-struct HnswSearchCandidate *HnswDiscardedHeapRemoveFirst(void *heap)
-{
-	DiscardedHeap *dh = (DiscardedHeap *) heap;
-	return BinaryHeapRemoveFirst(dh->heap);
-}
-
-void HnswDiscardedHeapFree(void *heap)
-{
-	DiscardedHeap *dh = (DiscardedHeap *) heap;
-	if (dh)
-	{
-		BinaryHeapFree(dh->heap);
-		pfree(dh);
-	}
-}
-
-/*
  * Allocate a search candidate
  */
 static HnswSearchCandidate *
@@ -1009,17 +818,47 @@ HnswEntryCandidate(char *base, HnswElement entryPoint, HnswQuery * q, Relation i
 /*
  * Compare candidate distances
  */
-/* pairingheap comparators no longer used (replaced by BN* versions) */
+static int
+CompareNearestCandidates(const pairingheap_node *a, const pairingheap_node *b, void *arg)
+{
+	if (HnswGetSearchCandidateConst(c_node, a)->distance < HnswGetSearchCandidateConst(c_node, b)->distance)
+		return 1;
+
+	if (HnswGetSearchCandidateConst(c_node, a)->distance > HnswGetSearchCandidateConst(c_node, b)->distance)
+		return -1;
+
+	return 0;
+}
 
 /*
  * Compare discarded candidate distances
  */
-/* see BNCompareNearestDiscardedCandidates */
+static int
+CompareNearestDiscardedCandidates(const pairingheap_node *a, const pairingheap_node *b, void *arg)
+{
+	if (HnswGetSearchCandidateConst(w_node, a)->distance < HnswGetSearchCandidateConst(w_node, b)->distance)
+		return 1;
+
+	if (HnswGetSearchCandidateConst(w_node, a)->distance > HnswGetSearchCandidateConst(w_node, b)->distance)
+		return -1;
+
+	return 0;
+}
 
 /*
  * Compare candidate distances
  */
-/* see BNCompareFurthestCandidates */
+static int
+CompareFurthestCandidates(const pairingheap_node *a, const pairingheap_node *b, void *arg)
+{
+	if (HnswGetSearchCandidateConst(w_node, a)->distance < HnswGetSearchCandidateConst(w_node, b)->distance)
+		return -1;
+
+	if (HnswGetSearchCandidateConst(w_node, a)->distance > HnswGetSearchCandidateConst(w_node, b)->distance)
+		return 1;
+
+	return 0;
+}
 
 /*
  * Init visited
@@ -1175,12 +1014,12 @@ HnswLoadUnvisitedFromDisk(HnswElement element, HnswUnvisited * unvisited, int *u
 /*
  * Algorithm 2 from paper
  */
-List	   *
-HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation index, HnswSupport * support, int m, bool inserting, HnswElement skipElement, visited_hash * v, void **discarded, bool initVisited, int64 *tuples, int patience)
+List *
+HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation index, HnswSupport * support, int m, bool inserting, HnswElement skipElement, visited_hash * v, pairingheap **discarded, bool initVisited, int64 *tuples, int patience)
 {
 	List	   *w = NIL;
-	BinaryHeap *C = BinaryHeapCreateInternal(BNCompareNearestCandidates);
-	BinaryHeap *W = BinaryHeapCreateInternal(BNCompareFurthestCandidates);
+	pairingheap *C = pairingheap_allocate(CompareNearestCandidates, NULL);
+	pairingheap *W = pairingheap_allocate(CompareFurthestCandidates, NULL);
 	int			wlen = 0;
 	visited_hash vh;
 	ListCell   *lc2;
@@ -1204,7 +1043,7 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 		InitVisited(base, v, inMemory, ef, m);
 
 		if (discarded != NULL)
-			*discarded = HnswDiscardedHeapCreate();
+			*discarded = pairingheap_allocate(CompareNearestDiscardedCandidates, NULL);
 	}
 
 	/* Create local memory for neighborhood if needed */
@@ -1229,8 +1068,8 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 				(*tuples)++;
 		}
 
-		BinaryHeapAdd(C, sc);
-		BinaryHeapAdd(W, sc);
+		pairingheap_add(C, &sc->c_node);
+		pairingheap_add(W, &sc->w_node);
 
 		/*
 		 * Do not count elements being deleted towards ef when vacuuming. It
@@ -1241,10 +1080,10 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 			wlen++;
 	}
 
-	while (!BinaryHeapIsEmpty(C))
+	while (!pairingheap_is_empty(C))
 	{
-			HnswSearchCandidate *c = BinaryHeapRemoveFirst(C);
-			HnswSearchCandidate *f = BinaryHeapFirst(W);
+		HnswSearchCandidate *c = HnswGetSearchCandidate(c_node, pairingheap_remove_first(C));
+		HnswSearchCandidate *f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
 		HnswElement cElement;
 		bool		result_updated = false;
 
@@ -1273,7 +1112,7 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 			double		eDistance;
 			bool		alwaysAdd = wlen < ef;
 
-			f = BinaryHeapFirst(W);
+			f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
 
 			if (inMemory)
 			{
@@ -1300,7 +1139,7 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 				{
 					/* Create a new candidate */
 					e = HnswInitSearchCandidate(base, eElement, eDistance);
-					HnswDiscardedHeapAdd(*discarded, e);
+					pairingheap_add(*discarded, &e->w_node);
 				}
 
 				continue;
@@ -1312,8 +1151,8 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 
 			/* Create a new candidate */
 			e = HnswInitSearchCandidate(base, eElement, eDistance);
-			BinaryHeapAdd(C, e);
-			BinaryHeapAdd(W, e);
+			pairingheap_add(C, &e->c_node);
+			pairingheap_add(W, &e->w_node);
 			result_updated = true;
 
 			/*
@@ -1328,10 +1167,10 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 				/* No need to decrement wlen */
 				if (wlen > ef)
 				{
-					HnswSearchCandidate *d = BinaryHeapRemoveFirst(W);
+					HnswSearchCandidate *d = HnswGetSearchCandidate(w_node, pairingheap_remove_first(W));
 
 					if (discarded != NULL)
-						HnswDiscardedHeapAdd(*discarded, d);
+						pairingheap_add(*discarded, &d->w_node);
 				}
 			}
 		}
@@ -1344,15 +1183,13 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 	}
 
 	/* Add each element of W to w */
-	while (!BinaryHeapIsEmpty(W))
+	while (!pairingheap_is_empty(W))
 	{
-		HnswSearchCandidate *sc = BinaryHeapRemoveFirst(W);
+		HnswSearchCandidate *sc = HnswGetSearchCandidate(w_node, pairingheap_remove_first(W));
 
 		w = lappend(w, sc);
 	}
 
-	BinaryHeapFree(C);
-	BinaryHeapFree(W);
 	return w;
 }
 

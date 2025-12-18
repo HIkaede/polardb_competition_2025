@@ -390,7 +390,7 @@ typedef struct HnswScanOpaqueData
 	bool		first;
 	List	   *w;
 	visited_hash v;
-	void	   *discarded;
+	pairingheap *discarded;
 	HnswQuery	q;
 	VectorSQ8  *q_sq8;		/* Cached quantized query vector for SQ8 indexes */
 	int			m;
@@ -442,14 +442,7 @@ bool		HnswCheckNorm(HnswSupport * support, Datum value);
 Buffer		HnswNewBuffer(Relation index, ForkNumber forkNum);
 void		HnswInitPage(Buffer buf, Page page);
 void		HnswInit(void);
-List	   *HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation index, HnswSupport * support, int m, bool inserting, HnswElement skipElement, visited_hash * v, void **discarded, bool initVisited, int64 *tuples, int patience);
-
-/* Discarded candidates heap wrapper (binary heap implementation hidden) */
-void	   *HnswDiscardedHeapCreate(void);
-void		HnswDiscardedHeapAdd(void *heap, struct HnswSearchCandidate *e);
-bool		HnswDiscardedHeapIsEmpty(void *heap);
-struct HnswSearchCandidate *HnswDiscardedHeapRemoveFirst(void *heap);
-void		HnswDiscardedHeapFree(void *heap);
+List	   *HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation index, HnswSupport * support, int m, bool inserting, HnswElement skipElement, visited_hash * v, pairingheap **discarded, bool initVisited, int64 *tuples, int patience);
 HnswElement HnswGetEntryPoint(Relation index);
 void		HnswGetMetaPageInfo(Relation index, int *m, HnswElement * entryPoint);
 void	   *HnswAlloc(HnswAllocator * allocator, Size size);
