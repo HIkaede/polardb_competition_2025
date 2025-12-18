@@ -228,6 +228,23 @@ HnswInitSupport(HnswSupport * support, Relation index)
 		support->distType = HNSW_DIST_COSINE;
 	else
 		support->distType = HNSW_DIST_OTHER;
+
+	/* Read quantization options from index reloptions */
+	if (index->rd_options)
+	{
+		HnswOptions *opts = (HnswOptions *) index->rd_options;
+		support->quantMode = (HnswQuantMode) opts->quantization;
+		support->pq_rerank = (opts->pq_rerank != 0);
+	}
+	else
+	{
+		/* Default values when no options specified */
+		support->quantMode = HNSW_QUANT_NONE;
+		support->pq_rerank = false;
+	}
+	
+	support->is_pq = (support->quantMode == HNSW_QUANT_PQ);
+	support->pqCodebook = NULL;
 }
 
 /*
@@ -600,6 +617,22 @@ HnswGetDistance(Datum a, Datum b, HnswSupport * support)
 	/* Treat NULL query or index vectors as zero distance to match existing behavior */
 	if (DatumGetPointer(a) == NULL || DatumGetPointer(b) == NULL)
 		return 0;
+
+	/* PQ distance calculation */
+	if (support->is_pq && support->pqCodebook != NULL)
+	{
+		VectorPQ   *pqA = (VectorPQ *) DatumGetPointer(a);
+		VectorPQ   *pqB = (VectorPQ *) DatumGetPointer(b);
+		
+		/* Check if both are PQ encoded (using dim field as marker) */
+		/* PQ encoded vectors have subvectorNum in a specific field */
+		if (pqA->subvectorNum == support->pqCodebook->subvectorNum &&
+			pqB->subvectorNum == support->pqCodebook->subvectorNum)
+		{
+			/* Both are PQ encoded - use SDC */
+			return PQL2SquaredDistancePQ(pqA, pqB, support->pqCodebook);
+		}
+	}
 
 	if (support->is_sq8)
 	{
@@ -1609,6 +1642,68 @@ hnsw_halfvec_support(PG_FUNCTION_ARGS)
 	};
 
 	PG_RETURN_POINTER(&typeInfo);
+}
+
+/*
+ * Get the codebook block number
+ */
+BlockNumber
+HnswGetCodebookBlkno(Relation index)
+{
+	Buffer		buf;
+	Page		page;
+	HnswMetaPage metap;
+	BlockNumber blkno;
+
+	buf = ReadBuffer(index, HNSW_METAPAGE_BLKNO);
+	LockBuffer(buf, BUFFER_LOCK_SHARE);
+	page = BufferGetPage(buf);
+	metap = HnswPageGetMeta(page);
+
+	if (unlikely(metap->magicNumber != HNSW_MAGIC_NUMBER))
+		elog(ERROR, "hnsw index is not valid");
+
+	blkno = metap->codebookBlkno;
+
+	UnlockReleaseBuffer(buf);
+
+	return blkno;
+}
+
+/*
+ * Update the metapage codebook block number
+ */
+void
+HnswUpdateMetaPageCodebook(Relation index, BlockNumber codebookBlkno, bool building)
+{
+	Buffer		buf;
+	Page		page;
+	GenericXLogState *state;
+	HnswMetaPage metap;
+
+	buf = ReadBufferExtended(index, MAIN_FORKNUM, HNSW_METAPAGE_BLKNO, RBM_NORMAL, NULL);
+	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+	
+	if (building)
+	{
+		state = NULL;
+		page = BufferGetPage(buf);
+	}
+	else
+	{
+		state = GenericXLogStart(index);
+		page = GenericXLogRegisterBuffer(state, buf, 0);
+	}
+
+	metap = HnswPageGetMeta(page);
+	metap->codebookBlkno = codebookBlkno;
+
+	if (building)
+		MarkBufferDirty(buf);
+	else
+		GenericXLogFinish(state);
+	
+	UnlockReleaseBuffer(buf);
 }
 
 FUNCTION_PREFIX PG_FUNCTION_INFO_V1(hnsw_bit_support);

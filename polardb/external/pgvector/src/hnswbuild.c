@@ -100,6 +100,7 @@ CreateMetaPage(HnswBuildState * buildstate)
 	metap->entryOffno = InvalidOffsetNumber;
 	metap->entryLevel = -1;
 	metap->insertPage = InvalidBlockNumber;
+	metap->codebookBlkno = InvalidBlockNumber;
 	((PageHeader) page)->pd_lower =
 		((char *) metap + sizeof(HnswMetaPageData)) - (char *) page;
 
@@ -470,6 +471,112 @@ InsertTupleInMemory(HnswBuildState * buildstate, HnswElement element)
 	LWLockRelease(entryLock);
 }
 
+
+/*
+ * Encode all elements in memory graph with PQ
+ * Called after codebook is generated
+ */
+static void
+PQEncodeGraphElements(HnswBuildState *buildstate)
+{
+	HnswGraph  *graph = buildstate->graph;
+	char	   *base = buildstate->hnswarea;
+	HnswElement element;
+	PQCodebook *codebook = buildstate->support.pqCodebook;
+	HnswAllocator *allocator = &buildstate->allocator;
+	int			subvectorNum = codebook->subvectorNum;
+	Size		pqSize = VECTOR_PQ_SIZE(subvectorNum);
+	MemoryContext oldCtx;
+	
+	oldCtx = MemoryContextSwitchTo(buildstate->tmpCtx);
+	
+	/* Traverse all elements in the graph */
+	for (element = HnswPtrAccess(base, graph->head);
+		 element != NULL;
+		 element = HnswPtrAccess(base, element->next))
+	{
+		Pointer		valuePtr = HnswPtrAccess(base, element->value);
+		VectorPQ   *pqVec;
+		Pointer		newValue;
+		
+		if (valuePtr == NULL)
+			continue;
+		
+		/* Encode the original vector */
+		if (buildstate->support.is_halfvec)
+			pqVec = PQEncodeHalfVector((HalfVector *) valuePtr, codebook);
+		else
+			pqVec = PQEncodeVector((Vector *) valuePtr, codebook);
+		
+		/* Allocate new memory for PQ encoded vector */
+		newValue = HnswAlloc(allocator, pqSize);
+		memcpy(newValue, pqVec, pqSize);
+		
+		/* Update element to point to PQ encoded vector */
+		HnswPtrStore(base, element->value, newValue);
+		
+		pfree(pqVec);
+		
+		/* Reset temp context periodically to avoid memory bloat */
+		MemoryContextReset(buildstate->tmpCtx);
+	}
+	
+	MemoryContextSwitchTo(oldCtx);
+}
+
+/*
+ * Build PQ codebook from collected samples
+ * Then encode all existing graph elements
+ */
+static void
+PQBuildCodebook(HnswBuildState *buildstate)
+{
+	int			subvectorNum;
+	PQCodebook *codebook;
+	PQSDCTable *sdcTable;
+	MemoryContext oldCtx;
+	
+	ereport(NOTICE,
+			(errmsg("generating PQ codebook from %d samples", buildstate->pqSampleCount)));
+	
+	/* Determine optimal subvector count */
+	subvectorNum = PQGetSubvectorNum(buildstate->dimensions);
+	
+	oldCtx = MemoryContextSwitchTo(buildstate->graphCtx);
+	
+	/* Generate codebook using k-means */
+	codebook = PQGenerateCodebook(buildstate->pqSamples,
+								  buildstate->pqSampleCount,
+								  buildstate->dimensions,
+								  subvectorNum,
+								  PQ_DEFAULT_CLUSTER_NUM);
+	
+	/* Generate SDC distance table */
+	sdcTable = PQGenerateSDCTable(codebook);
+	
+	MemoryContextSwitchTo(oldCtx);
+	
+	/* Store in support structure */
+	buildstate->support.pqCodebook = codebook;
+	buildstate->pqQmin = sdcTable->qmin;
+	buildstate->pqQmax = sdcTable->qmax;
+	
+	/* Encode all existing elements in the graph */
+	ereport(NOTICE,
+			(errmsg("encoding existing graph elements with PQ")));
+	PQEncodeGraphElements(buildstate);
+	
+	/* Mark codebook as ready */
+	buildstate->pqCodebookReady = true;
+	
+	/* Free sample buffer */
+	pfree(buildstate->pqSamples);
+	buildstate->pqSamples = NULL;
+	
+	ereport(NOTICE,
+			(errmsg("PQ codebook ready, continuing build with PQ encoding")));
+}
+
 /*
  * Insert tuple
  */
@@ -490,8 +597,42 @@ InsertTuple(Relation index, Datum *values, bool *isnull, ItemPointer heaptid, Hn
 	if (!HnswFormIndexValue(&value, values, isnull, buildstate->typeInfo, support))
 		return false;
 
-	/* Get datum size */
-	if (support->is_sq8)
+	/* PQ sampling: collect samples before codebook is ready */
+	if (support->is_pq && !buildstate->pqCodebookReady)
+	{
+		/* Extract vector data for sampling */
+		if (buildstate->pqSampleCount < buildstate->pqSampleMax)
+		{
+			float *sampleDst = &buildstate->pqSamples[buildstate->pqSampleCount * buildstate->dimensions];
+			
+			if (support->is_halfvec)
+			{
+				HalfVector *hvec = DatumGetHalfVector(value);
+				for (int i = 0; i < hvec->dim; i++)
+					sampleDst[i] = HalfToFloat4(hvec->x[i]);
+			}
+			else
+			{
+				Vector *vec = DatumGetVector(value);
+				memcpy(sampleDst, vec->x, vec->dim * sizeof(float));
+			}
+			buildstate->pqSampleCount++;
+		}
+		
+		/* Check if we have enough samples to generate codebook */
+		if (buildstate->pqSampleCount >= buildstate->pqSampleMax)
+		{
+			PQBuildCodebook(buildstate);
+		}
+	}
+
+	/* Get datum size - handle PQ encoded vectors */
+	if (support->is_pq && buildstate->pqCodebookReady)
+	{
+		/* After codebook is ready, use PQ encoded size */
+		valueSize = VECTOR_PQ_SIZE(support->pqCodebook->subvectorNum);
+	}
+	else if (support->is_sq8)
 	{
 		if (support->is_halfvec)
 			valueSize = VECTOR_SQ8_SIZE(DatumGetHalfVector(value)->dim);
@@ -555,8 +696,21 @@ InsertTuple(Relation index, Datum *values, bool *isnull, ItemPointer heaptid, Hn
 	 */
 	LWLockRelease(&graph->allocatorLock);
 
-	/* Copy the datum */
-	if (support->is_sq8)
+	/* Copy the datum - with PQ encoding if codebook is ready */
+	if (support->is_pq && buildstate->pqCodebookReady)
+	{
+		/* Encode vector using PQ */
+		VectorPQ *pqVec;
+		
+		if (support->is_halfvec)
+			pqVec = PQEncodeHalfVector(DatumGetHalfVector(value), support->pqCodebook);
+		else
+			pqVec = PQEncodeVector(DatumGetVector(value), support->pqCodebook);
+		
+		memcpy(valuePtr, pqVec, valueSize);
+		pfree(pqVec);
+	}
+	else if (support->is_sq8)
 	{
 		if (support->is_halfvec)
 		{
@@ -686,6 +840,7 @@ HnswSharedMemoryAlloc(Size size, void *state)
 	return chunk;
 }
 
+
 /*
  * Initialize the build state
  */
@@ -697,6 +852,7 @@ InitBuildState(HnswBuildState * buildstate, Relation heap, Relation index, Index
 	buildstate->indexInfo = indexInfo;
 	buildstate->forkNum = forkNum;
 	buildstate->typeInfo = HnswGetTypeInfo(index);
+
 
 	buildstate->m = HnswGetM(index);
 	buildstate->efConstruction = HnswGetEfConstruction(index);
@@ -751,6 +907,31 @@ InitBuildState(HnswBuildState * buildstate, Relation heap, Relation index, Index
 	buildstate->hnswleader = NULL;
 	buildstate->hnswshared = NULL;
 	buildstate->hnswarea = NULL;
+
+	/* Initialize PQ sampling state */
+	if (buildstate->support.quantMode == HNSW_QUANT_PQ)
+	{
+		/* Estimate sample size - use PQ_SAMPLE_NUM or less for small tables */
+		buildstate->pqSampleMax = Min(PQ_SAMPLE_NUM, 
+									  (int)(maintenance_work_mem * 1024L / 
+											(buildstate->dimensions * sizeof(float) * 2)));
+		if (buildstate->pqSampleMax < 1000)
+			buildstate->pqSampleMax = 1000;
+		
+		buildstate->pqSamples = (float *) palloc(buildstate->pqSampleMax * 
+												 buildstate->dimensions * sizeof(float));
+		buildstate->pqSampleCount = 0;
+		buildstate->pqCodebookReady = false;
+		buildstate->pqQmin = 0.0f;
+		buildstate->pqQmax = 0.0f;
+	}
+	else
+	{
+		buildstate->pqSamples = NULL;
+		buildstate->pqSampleCount = 0;
+		buildstate->pqSampleMax = 0;
+		buildstate->pqCodebookReady = false;
+	}
 }
 
 /*
@@ -1140,6 +1321,17 @@ BuildIndex(Relation heap, Relation index, IndexInfo *indexInfo,
 	InitBuildState(buildstate, heap, index, indexInfo, forkNum);
 
 	BuildGraph(buildstate);
+
+	/* Save PQ codebook if PQ mode was used */
+	if (buildstate->support.is_pq && buildstate->pqCodebookReady)
+	{
+		BlockNumber codebookBlkno;
+
+		ereport(NOTICE,
+				(errmsg("saving PQ codebook to index")));
+		codebookBlkno = PQSaveCodebook(index, buildstate->support.pqCodebook, true);
+		HnswUpdateMetaPageCodebook(index, codebookBlkno, true);
+	}
 
 	if (RelationNeedsWAL(index) || forkNum == INIT_FORKNUM)
 		log_newpage_range(index, forkNum, 0, RelationGetNumberOfBlocksInFork(index, forkNum), true);

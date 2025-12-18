@@ -12,6 +12,8 @@
 #include "utils/sampling.h"
 #include "vector.h"
 #include "sq8utils.h"
+#include "pqutils.h"
+#include "halfutils.h"
 
 #define HNSW_MAX_DIM 2000
 #define HNSW_MAX_NNZ 1000
@@ -129,6 +131,14 @@ typedef enum HnswIterativeScanMode
 	HNSW_ITERATIVE_SCAN_STRICT
 }			HnswIterativeScanMode;
 
+/* Quantization modes */
+typedef enum HnswQuantMode
+{
+	HNSW_QUANT_NONE = 0,	/* No quantization - use original vectors */
+	HNSW_QUANT_SQ8 = 1,		/* Scalar Quantization 8-bit */
+	HNSW_QUANT_PQ = 2		/* Product Quantization */
+}			HnswQuantMode;
+
 typedef struct HnswElementData HnswElementData;
 typedef struct HnswNeighborArray HnswNeighborArray;
 
@@ -188,10 +198,12 @@ typedef struct HnswSearchCandidate
 /* HNSW index options */
 typedef struct HnswOptions
 {
-	int32		vl_len_;		/* varlena header (do not touch directly!) */
-	int			m;				/* number of connections */
-	int			efConstruction; /* size of dynamic candidate list */
-	int			patience;		/* patience limit for adaptive early stopping */
+	int32		vl_len_;			 /* varlena header (do not touch directly!) */
+	int			m;					 /* number of connections */
+	int			efConstruction; 	 /* size of dynamic candidate list */
+	int			patience;			 /* patience limit for adaptive early stopping */
+	enum HnswQuantMode quantization; /* quantization mode */
+	bool		pq_rerank;			 /* enable reranking with original vectors for PQ */
 }			HnswOptions;
 
 typedef struct HnswGraph
@@ -276,7 +288,11 @@ typedef struct HnswSupport
 	Oid			collation;
 	bool		is_sq8;
 	bool		is_halfvec;
+	bool		is_pq;
 	HnswDistType distType;
+	HnswQuantMode quantMode;
+	bool		pq_rerank;
+	PQCodebook *pqCodebook;
 }			HnswSupport;
 
 typedef struct HnswQuery
@@ -321,6 +337,14 @@ typedef struct HnswBuildState
 	HnswLeader *hnswleader;
 	HnswShared *hnswshared;
 	char	   *hnswarea;
+
+	/* PQ build state */
+	float	   *pqSamples;			/* Sampled vectors for k-means */
+	int			pqSampleCount;		/* Number of samples collected */
+	int			pqSampleMax;		/* Maximum samples to collect */
+	bool		pqCodebookReady;	/* Codebook has been generated */
+	float		pqQmin;				/* SDC distance table min value */
+	float		pqQmax;				/* SDC distance table range */
 }			HnswBuildState;
 
 typedef struct HnswMetaPageData
@@ -334,6 +358,7 @@ typedef struct HnswMetaPageData
 	OffsetNumber entryOffno;
 	int16		entryLevel;
 	BlockNumber insertPage;
+	BlockNumber codebookBlkno;
 }			HnswMetaPageData;
 
 typedef HnswMetaPageData * HnswMetaPage;
@@ -393,6 +418,7 @@ typedef struct HnswScanOpaqueData
 	pairingheap *discarded;
 	HnswQuery	q;
 	VectorSQ8  *q_sq8;		/* Cached quantized query vector for SQ8 indexes */
+	PQDistTable *q_pq_dist;	/* Precomputed distance table for PQ indexes */
 	int			m;
 	int64		tuples;
 	double		previousDistance;
@@ -451,6 +477,8 @@ HnswElement HnswInitElementFromBlock(BlockNumber blkno, OffsetNumber offno);
 void		HnswFindElementNeighbors(char *base, HnswElement element, HnswElement entryPoint, Relation index, HnswSupport * support, int m, int efConstruction, bool existing, int patience);
 HnswSearchCandidate *HnswEntryCandidate(char *base, HnswElement em, HnswQuery * q, Relation rel, HnswSupport * support, bool loadVec);
 void		HnswUpdateMetaPage(Relation index, int updateEntry, HnswElement entryPoint, BlockNumber insertPage, ForkNumber forkNum, bool building);
+void		HnswUpdateMetaPageCodebook(Relation index, BlockNumber codebookBlkno, bool building);
+BlockNumber HnswGetCodebookBlkno(Relation index);
 void		HnswSetNeighborTuple(char *base, HnswNeighborTuple ntup, HnswElement e, int m);
 void		HnswAddHeapTid(HnswElement element, ItemPointer heaptid);
 HnswNeighborArray *HnswInitNeighborArray(int lm, HnswAllocator * allocator);

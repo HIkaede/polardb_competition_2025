@@ -1,0 +1,159 @@
+/*-------------------------------------------------------------------------
+ *
+ * pqutils.h
+ *	  Product Quantization utilities for HNSW index
+ *
+ * Based on HNSW-Flash implementation
+ *
+ *-------------------------------------------------------------------------
+ */
+
+#ifndef PQUTILS_H
+#define PQUTILS_H
+
+#include "postgres.h"
+#include "access/genam.h"
+#include "vector.h"
+#include "halfvec.h"
+#include <stdint.h>
+
+/* PQ Parameters */
+#define PQ_DEFAULT_SUBVECTOR_NUM	16		/* Number of subvectors */
+#define PQ_DEFAULT_CLUSTER_NUM		16		/* Number of clusters per subvector (4-bit) */
+#define PQ_MAX_SUBVECTOR_NUM		64
+#define PQ_MAX_CLUSTER_NUM			256
+#define PQ_KMEANS_ITERATIONS		12		/* K-means iteration count */
+#define PQ_SAMPLE_NUM				100000	/* Sample size for k-means */
+
+
+
+/* 
+ * PQ Codebook structure
+ * Stores k-means centroids for each subvector
+ * Layout: [subvector_0: cluster_0...cluster_k] [subvector_1: cluster_0...cluster_k] ...
+ */
+typedef struct PQCodebook
+{
+	int32		vl_len_;		/* varlena header */
+	int16		dim;			/* original vector dimension */
+	int16		subvectorNum;	/* number of subvectors */
+	int16		clusterNum;		/* clusters per subvector */
+	int16		subvectorDim;	/* dimension per subvector (dim / subvectorNum) */
+	float		centroids[FLEXIBLE_ARRAY_MEMBER];  /* centroids data */
+} PQCodebook;
+
+#define PQ_CODEBOOK_SIZE(dim, subvec_num, cluster_num) \
+	(offsetof(PQCodebook, centroids) + sizeof(float) * (dim) * (cluster_num))
+
+/*
+ * PQ Distance Table structure
+ * Precomputed distances from query to all centroids
+ * Layout: [subvector_0: dist_to_cluster_0...dist_to_cluster_k] ...
+ */
+typedef struct PQDistTable
+{
+	int16		subvectorNum;
+	int16		clusterNum;
+	float		distances[FLEXIBLE_ARRAY_MEMBER];
+}			PQDistTable;
+
+#define PQ_DIST_TABLE_SIZE(subvec_num, cluster_num) \
+	(offsetof(PQDistTable, distances) + sizeof(float) * (subvec_num) * (cluster_num))
+
+/*
+ * PQ Encoded Vector structure
+ * Each byte stores 2 cluster indices (4-bit each) when clusterNum=16
+ */
+typedef struct VectorPQ
+{
+	int32		vl_len_;		/* varlena header */
+	int16		dim;			/* original dimension */
+	int16		subvectorNum;	/* number of subvectors */
+	uint8		codes[FLEXIBLE_ARRAY_MEMBER];  /* cluster indices */
+}			VectorPQ;
+
+/* Size calculation: for 16 clusters, 2 indices per byte */
+#define VECTOR_PQ_SIZE(subvec_num) \
+	(offsetof(VectorPQ, codes) + ((subvec_num) + 1) / 2)
+
+/* Extract cluster indices from packed bytes */
+#define PQ_GET_HIGH_NIBBLE(x) (((x) >> 4) & 0x0F)
+#define PQ_GET_LOW_NIBBLE(x) ((x) & 0x0F)
+#define PQ_PACK_NIBBLES(high, low) ((((high) & 0x0F) << 4) | ((low) & 0x0F))
+
+/*
+ * PQ Build State - used during index construction
+ */
+typedef struct PQBuildState
+{
+	int			dim;				/* vector dimension */
+	int			subvectorNum;		/* number of subvectors */
+	int			clusterNum;			/* clusters per subvector */
+	int			subvectorDim;		/* dimension per subvector */
+	PQCodebook *codebook;			/* trained codebook */
+	float	   *sampleVectors;		/* sampled vectors for k-means */
+	int			sampleCount;		/* number of samples */
+}			PQBuildState;
+
+/*
+ * PQ Scan State - used during index scan
+ */
+typedef struct PQScanState
+{
+	PQCodebook *codebook;			/* loaded codebook */
+	PQDistTable *distTable;			/* precomputed distance table */
+	float	   *queryVector;		/* original query vector for rerank */
+	int			dim;
+	bool		needRerank;			/* whether to rerank results */
+}			PQScanState;
+
+/*
+ * PQ SDC Table - precomputed distances between cluster centroids
+ * Used for Symmetric Distance Computation
+ * Layout: [subvec_0: [c0-c0, c0-c1, ..., c0-ck, c1-c0, ...]] [subvec_1: ...] ...
+ */
+typedef struct PQSDCTable
+{
+	int32		vl_len_;			/* varlena header */
+	int16		subvectorNum;
+	int16		clusterNum;
+	float		qmin;				/* SQ quantization min value */
+	float		qmax;				/* SQ quantization range */
+	uint8		distances[FLEXIBLE_ARRAY_MEMBER];  /* [subvecNum * clusterNum * clusterNum] */
+}			PQSDCTable;
+
+#define PQ_SDC_TABLE_SIZE(subvec_num, cluster_num) \
+	(offsetof(PQSDCTable, distances) + sizeof(uint8) * (subvec_num) * (cluster_num) * (cluster_num))
+
+/* Codebook functions */
+extern PQCodebook *PQGenerateCodebook(float *samples, int sampleCount, int dim,
+									  int subvectorNum, int clusterNum);
+extern BlockNumber PQSaveCodebook(Relation index, PQCodebook *codebook, bool building);
+extern PQCodebook *PQLoadCodebook(Relation index);
+
+/* Encoding functions */
+extern VectorPQ *PQEncodeVector(Vector *v, PQCodebook *codebook);
+extern VectorPQ *PQEncodeHalfVector(HalfVector *v, PQCodebook *codebook);
+
+/* Distance table functions */
+extern PQDistTable *PQComputeDistTable(Vector *query, PQCodebook *codebook);
+extern PQDistTable *PQComputeDistTableHalfVec(HalfVector *query, PQCodebook *codebook);
+
+/* Distance computation */
+extern float PQL2SquaredDistance(VectorPQ *a, PQDistTable *distTable);
+extern float PQL2SquaredDistancePQ(VectorPQ *a, VectorPQ *b, PQCodebook *codebook);
+extern float PQSDCDistance(VectorPQ *a, VectorPQ *b, PQSDCTable *sdcTable);
+
+/* SDC Table functions */
+extern PQSDCTable *PQGenerateSDCTable(PQCodebook *codebook);
+
+/* Rerank functions */
+extern float PQRerankL2Distance(VectorPQ *pq, Vector *originalQuery, 
+								PQCodebook *codebook);
+
+/* Utility functions */
+extern void PQInit(void);
+extern int PQGetSubvectorNum(int dim);
+extern int PQGetEncodedSize(int subvectorNum);
+
+#endif							/* PQUTILS_H */

@@ -133,6 +133,17 @@ hnswbeginscan(Relation index, int nkeys, int norderbys)
 	/* Set support functions */
 	HnswInitSupport(&so->support, index);
 
+	/* Load PQ codebook if PQ mode is enabled */
+	if (so->support.is_pq)
+	{
+		so->support.pqCodebook = PQLoadCodebook(index);
+		if (so->support.pqCodebook == NULL)
+		{
+			/* Codebook not found, disable PQ mode for this scan */
+			so->support.is_pq = false;
+		}
+	}
+
 	/*
 	 * Use a lower max allocation size than default to allow scanning more
 	 * tuples for iterative search before exceeding work_mem
@@ -164,6 +175,7 @@ hnswrescan(IndexScanDesc scan, ScanKey keys, int nkeys, ScanKey orderbys, int no
 	so->v.tids = NULL;
 	so->discarded = NULL;
 	so->q_sq8 = NULL;		/* Reset cached quantized query vector */
+	so->q_pq_dist = NULL;	/* Reset cached PQ distance table */
 	so->tuples = 0;
 	so->previousDistance = -get_float8_infinity();
 	MemoryContextReset(so->tmpCtx);
@@ -268,6 +280,21 @@ hnswgettuple(IndexScanDesc scan, ScanDirection dir)
 		else
 		{
 			so->q_sq8 = NULL;
+		}
+
+		/* Precompute PQ distance table for PQ mode */
+		if (so->support.is_pq && so->support.pqCodebook != NULL && PointerIsValid(DatumGetPointer(value)))
+		{
+			MemoryContext pqCtx = MemoryContextSwitchTo(so->tmpCtx);
+			Vector *vec = DatumGetVector(value);
+
+			so->q_pq_dist = PQComputeDistTable(vec, so->support.pqCodebook);
+
+			MemoryContextSwitchTo(pqCtx);
+		}
+		else
+		{
+			so->q_pq_dist = NULL;
 		}
 
 		/*
