@@ -298,6 +298,7 @@ typedef struct HnswSupport
 typedef struct HnswQuery
 {
 	Datum		value;
+	PQDistTable *pq_dist;	/* Precomputed distance table for PQ ADC */
 }			HnswQuery;
 
 typedef struct HnswBuildState

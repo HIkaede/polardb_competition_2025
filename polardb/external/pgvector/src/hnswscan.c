@@ -8,6 +8,87 @@
 #include "utils/float.h"
 #include "utils/memutils.h"
 
+/* Forward declarations */
+static List *GetScanItems(IndexScanDesc scan, Datum value);
+static List *ResumeScanItems(IndexScanDesc scan);
+static List *HnswPQRerank(IndexScanDesc scan, List *candidates, Datum queryValue);
+
+/*
+ * Comparison function for sorting candidates by distance
+ */
+static int
+HnswSearchCandidateCompare(const ListCell *a, const ListCell *b)
+{
+	const HnswSearchCandidate *ca = (const HnswSearchCandidate *) lfirst(a);
+	const HnswSearchCandidate *cb = (const HnswSearchCandidate *) lfirst(b);
+	
+	if (ca->distance < cb->distance)
+		return -1;
+	else if (ca->distance > cb->distance)
+		return 1;
+	return 0;
+}
+
+/*
+ * Rerank candidates using original vector distance
+ * Returns reranked list sorted by distance
+ */
+static List *
+HnswPQRerank(IndexScanDesc scan, List *candidates, Datum queryValue)
+{
+	HnswScanOpaque so = (HnswScanOpaque) scan->opaque;
+	Relation index = scan->indexRelation;
+	Vector *queryVec = DatumGetVector(queryValue);
+	ListCell *lc;
+	int candidateCount = list_length(candidates);
+	int rerankCount;
+	char *base = NULL;  /* Base pointer for HnswPtrAccess */
+	
+	/* Calculate rerank count: use ef_search as rerank scope */
+	rerankCount = Min(candidateCount, hnsw_ef_search);
+	
+	ereport(DEBUG1, 
+			(errmsg("PQ rerank: processing %d candidates (rerank top %d)", 
+					candidateCount, rerankCount)));
+	
+	/* Rerank top candidates */
+	int count = 0;
+	foreach(lc, candidates)
+	{
+		HnswSearchCandidate *sc = (HnswSearchCandidate *) lfirst(lc);
+		HnswElement element = HnswPtrAccess(base, sc->element);
+		
+		if (count < rerankCount)
+		{
+			/* Load original vector and recompute exact distance */
+			Buffer buf = ReadBuffer(index, element->blkno);
+			LockBuffer(buf, BUFFER_LOCK_SHARE);
+			Page page = BufferGetPage(buf);
+			HnswElementTuple etup = (HnswElementTuple) PageGetItem(page, 
+												PageGetItemId(page, element->offno));
+			
+			/* Check if stored as PQ */
+			Vector *storedVec = (Vector *) &etup->data;
+			if (storedVec->unused == 2)  /* PQ encoded */
+			{
+				VectorPQ *pqVec = (VectorPQ *) storedVec;
+				/* Recompute using centroid reconstruction */
+				sc->distance = (double) PQRerankL2Distance(pqVec, queryVec, so->support.pqCodebook);
+			}
+			/* else: already original vector, distance is accurate */
+			
+			UnlockReleaseBuffer(buf);
+		}
+		
+		count++;
+	}
+	
+	/* Re-sort by updated distances */
+	list_sort(candidates, HnswSearchCandidateCompare);
+	
+	return candidates;
+}
+
 /*
  * Algorithm 5 from paper
  */
@@ -176,6 +257,7 @@ hnswrescan(IndexScanDesc scan, ScanKey keys, int nkeys, ScanKey orderbys, int no
 	so->discarded = NULL;
 	so->q_sq8 = NULL;		/* Reset cached quantized query vector */
 	so->q_pq_dist = NULL;	/* Reset cached PQ distance table */
+	so->q.pq_dist = NULL;	/* Reset query PQ distance table pointer */
 	so->tuples = 0;
 	so->previousDistance = -get_float8_infinity();
 	MemoryContextReset(so->tmpCtx);
@@ -289,12 +371,14 @@ hnswgettuple(IndexScanDesc scan, ScanDirection dir)
 			Vector *vec = DatumGetVector(value);
 
 			so->q_pq_dist = PQComputeDistTable(vec, so->support.pqCodebook);
+			so->q.pq_dist = so->q_pq_dist;  /* Link to query structure for ADC */
 
 			MemoryContextSwitchTo(pqCtx);
 		}
 		else
 		{
 			so->q_pq_dist = NULL;
+			so->q.pq_dist = NULL;
 		}
 
 		/*
@@ -307,6 +391,14 @@ hnswgettuple(IndexScanDesc scan, ScanDirection dir)
 
 		/* Release shared lock */
 		UnlockPage(scan->indexRelation, HNSW_SCAN_LOCK, ShareLock);
+
+		/* Apply PQ rerank if enabled */
+		if (so->support.pq_rerank && so->support.is_pq && 
+			so->support.pqCodebook != NULL && so->q_pq_dist != NULL &&
+			list_length(so->w) > 0)
+		{
+			so->w = HnswPQRerank(scan, so->w, value);
+		}
 
 		so->first = false;
 

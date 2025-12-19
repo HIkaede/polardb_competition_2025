@@ -610,27 +610,38 @@ HnswLoadElementFromTuple(HnswElement element, HnswElementTuple etup, bool loadHe
 
 /*
  * Calculate the distance between values
+ * Now supports PQ ADC when pq_dist is provided
  */
 static inline double
-HnswGetDistance(Datum a, Datum b, HnswSupport * support)
+HnswGetDistance(Datum a, Datum b, HnswSupport * support, PQDistTable *pq_dist)
 {
 	/* Treat NULL query or index vectors as zero distance to match existing behavior */
 	if (DatumGetPointer(a) == NULL || DatumGetPointer(b) == NULL)
 		return 0;
 
-	/* PQ distance calculation */
+	/* PQ distance calculation - prioritize ADC if distTable available */
 	if (support->is_pq && support->pqCodebook != NULL)
 	{
-		VectorPQ   *pqA = (VectorPQ *) DatumGetPointer(a);
-		VectorPQ   *pqB = (VectorPQ *) DatumGetPointer(b);
+		Vector *vecB = (Vector *) DatumGetPointer(b);
 		
-		/* Check if both are PQ encoded (using dim field as marker) */
-		/* PQ encoded vectors have subvectorNum in a specific field */
-		if (pqA->subvectorNum == support->pqCodebook->subvectorNum &&
-			pqB->subvectorNum == support->pqCodebook->subvectorNum)
+		/* Check if b is PQ encoded (using unused field as marker) */
+		if (vecB->unused == 2)
 		{
-			/* Both are PQ encoded - use SDC */
-			return PQL2SquaredDistancePQ(pqA, pqB, support->pqCodebook);
+			VectorPQ *pqB = (VectorPQ *) vecB;
+			
+			/* Use ADC if we have precomputed distance table */
+			if (pq_dist != NULL && pqB->subvectorNum == pq_dist->subvectorNum)
+			{
+				return (double) PQL2SquaredDistance(pqB, pq_dist);
+			}
+			
+			/* Fallback: both PQ encoded, use SDC */
+			VectorPQ *pqA = (VectorPQ *) DatumGetPointer(a);
+			if (pqA->subvectorNum == support->pqCodebook->subvectorNum &&
+				pqB->subvectorNum == support->pqCodebook->subvectorNum)
+			{
+				return (double) PQL2SquaredDistancePQ(pqA, pqB, support->pqCodebook);
+			}
 		}
 	}
 
@@ -783,7 +794,7 @@ HnswLoadElementImpl(BlockNumber blkno, OffsetNumber offno, double *distance, Hns
 		if (DatumGetPointer(q->value) == NULL)
 			*distance = 0;
 		else
-			*distance = HnswGetDistance(q->value, PointerGetDatum(&etup->data), support);
+			*distance = HnswGetDistance(q->value, PointerGetDatum(&etup->data), support, q->pq_dist);
 	}
 
 	/* Load element */
@@ -815,7 +826,7 @@ GetElementDistance(char *base, HnswElement element, HnswQuery * q, HnswSupport *
 {
 	Datum		value = HnswGetValue(base, element);
 
-	return HnswGetDistance(q->value, value, support);
+	return HnswGetDistance(q->value, value, support, q->pq_dist);
 }
 
 /*
@@ -1289,7 +1300,7 @@ CheckElementCloser(char *base, HnswCandidate * e, List *r, HnswSupport * support
 		HnswCandidate *ri = lfirst(lc2);
 		HnswElement riElement = HnswPtrAccess(base, ri->element);
 		Datum		riValue = HnswGetValue(base, riElement);
-		float		distance = HnswGetDistance(eValue, riValue, support);
+		float		distance = HnswGetDistance(eValue, riValue, support, NULL);
 
 		if (distance <= e->distance)
 			return false;
