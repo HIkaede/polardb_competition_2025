@@ -368,10 +368,18 @@ hnswgettuple(IndexScanDesc scan, ScanDirection dir)
 		if (so->support.is_pq && so->support.pqCodebook != NULL && PointerIsValid(DatumGetPointer(value)))
 		{
 			MemoryContext pqCtx = MemoryContextSwitchTo(so->tmpCtx);
-			Vector *vec = DatumGetVector(value);
-
-			/* Use quantized distance table if enabled (controlled by hnsw.pq_use_quantized_table GUC) */
-			so->q_pq_dist = PQComputeDistTable(vec, so->support.pqCodebook, hnsw_pq_use_quantized_table);
+			
+			if (so->support.is_halfvec)
+			{
+				HalfVector *hvec = DatumGetHalfVector(value);
+				so->q_pq_dist = PQComputeDistTableHalfVec(hvec, so->support.pqCodebook, hnsw_pq_use_quantized_table);
+			}
+			else
+			{
+				Vector *vec = DatumGetVector(value);
+				so->q_pq_dist = PQComputeDistTable(vec, so->support.pqCodebook, hnsw_pq_use_quantized_table);
+			}
+			
 			so->q.pq_dist = so->q_pq_dist;  /* Link to query structure for ADC */
 
 			MemoryContextSwitchTo(pqCtx);
