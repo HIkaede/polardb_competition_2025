@@ -370,7 +370,8 @@ hnswgettuple(IndexScanDesc scan, ScanDirection dir)
 			MemoryContext pqCtx = MemoryContextSwitchTo(so->tmpCtx);
 			Vector *vec = DatumGetVector(value);
 
-			so->q_pq_dist = PQComputeDistTable(vec, so->support.pqCodebook);
+			/* Use quantized distance table if enabled (controlled by hnsw.pq_use_quantized_table GUC) */
+			so->q_pq_dist = PQComputeDistTable(vec, so->support.pqCodebook, hnsw_pq_use_quantized_table);
 			so->q.pq_dist = so->q_pq_dist;  /* Link to query structure for ADC */
 
 			MemoryContextSwitchTo(pqCtx);

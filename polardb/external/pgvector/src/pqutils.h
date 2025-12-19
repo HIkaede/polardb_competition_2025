@@ -49,16 +49,32 @@ typedef struct PQCodebook
  * PQ Distance Table structure
  * Precomputed distances from query to all centroids
  * Layout: [subvector_0: dist_to_cluster_0...dist_to_cluster_k] ...
+ * 
+ * Supports both float and quantized uint8 storage for memory efficiency.
+ * When useQuantized is true, the data array stores uint8 values (cast appropriately).
+ * When useQuantized is false, the data array stores float values.
  */
 typedef struct PQDistTable
 {
 	int16		subvectorNum;
 	int16		clusterNum;
-	float		distances[FLEXIBLE_ARRAY_MEMBER];
+	bool		useQuantized;		/* true if using quantized distances */
+	float		qmin;				/* minimum distance value for dequantization */
+	float		qscale;				/* scale factor: (qmax - qmin) / 255 */
+	/* Flexible array - interpretation depends on useQuantized flag */
+	/* Cast to (uint8*) if useQuantized, (float*) otherwise */
+	char		data[FLEXIBLE_ARRAY_MEMBER];
 }			PQDistTable;
 
 #define PQ_DIST_TABLE_SIZE(subvec_num, cluster_num) \
-	(offsetof(PQDistTable, distances) + sizeof(float) * (subvec_num) * (cluster_num))
+	(offsetof(PQDistTable, data) + sizeof(float) * (subvec_num) * (cluster_num))
+
+#define PQ_DIST_TABLE_SIZE_QUANTIZED(subvec_num, cluster_num) \
+	(offsetof(PQDistTable, data) + sizeof(uint8) * (subvec_num) * (cluster_num))
+
+/* Accessor macros for type-safe data access */
+#define PQ_DIST_TABLE_FLOAT_PTR(distTable) ((float*)(distTable)->data)
+#define PQ_DIST_TABLE_UINT8_PTR(distTable) ((uint8*)(distTable)->data)
 
 /*
  * PQ Encoded Vector structure
@@ -136,8 +152,8 @@ extern VectorPQ *PQEncodeVector(Vector *v, PQCodebook *codebook);
 extern VectorPQ *PQEncodeHalfVector(HalfVector *v, PQCodebook *codebook);
 
 /* Distance table functions */
-extern PQDistTable *PQComputeDistTable(Vector *query, PQCodebook *codebook);
-extern PQDistTable *PQComputeDistTableHalfVec(HalfVector *query, PQCodebook *codebook);
+extern PQDistTable *PQComputeDistTable(Vector *query, PQCodebook *codebook, bool useQuantized);
+extern PQDistTable *PQComputeDistTableHalfVec(HalfVector *query, PQCodebook *codebook, bool useQuantized);
 
 /* Distance computation */
 extern float PQL2SquaredDistance(VectorPQ *a, PQDistTable *distTable);

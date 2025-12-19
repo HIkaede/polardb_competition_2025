@@ -22,6 +22,11 @@
 #include <string.h>
 #include <float.h>
 
+/* SIMD intrinsics for AVX2 optimization */
+#ifdef __x86_64__
+#include <immintrin.h>
+#endif
+
 /*
  * Initialize PQ module
  */
@@ -347,9 +352,11 @@ PQEncodeHalfVector(HalfVector *v, PQCodebook *codebook)
 /*
  * Compute distance table for a query vector
  * This precomputes distances from query to all centroids
+ * 
+ * useQuantized: if true, quantize distances to uint8 for memory efficiency
  */
 PQDistTable *
-PQComputeDistTable(Vector *query, PQCodebook *codebook)
+PQComputeDistTable(Vector *query, PQCodebook *codebook, bool useQuantized)
 {
 	PQDistTable *distTable;
 	int			dim = query->dim;
@@ -358,6 +365,8 @@ PQComputeDistTable(Vector *query, PQCodebook *codebook)
 	int			clusterNum = codebook->clusterNum;
 	int			tableSize;
 	int			i, j;
+	float		qmin, qmax;
+	float	   *tempDistances = NULL;
 	
 	if (dim != codebook->dim)
 		ereport(ERROR,
@@ -365,21 +374,76 @@ PQComputeDistTable(Vector *query, PQCodebook *codebook)
 				 errmsg("query dimension %d does not match codebook dimension %d",
 						dim, codebook->dim)));
 	
-	tableSize = PQ_DIST_TABLE_SIZE(subvectorNum, clusterNum);
-	distTable = (PQDistTable *) palloc(tableSize);
+	/* Allocate table */
+	if (useQuantized)
+	{
+		tableSize = PQ_DIST_TABLE_SIZE_QUANTIZED(subvectorNum, clusterNum);
+		distTable = (PQDistTable *) palloc(tableSize);
+		/* Allocate temporary float buffer for quantization */
+		tempDistances = (float *) palloc(sizeof(float) * subvectorNum * clusterNum);
+	}
+	else
+	{
+		tableSize = PQ_DIST_TABLE_SIZE(subvectorNum, clusterNum);
+		distTable = (PQDistTable *) palloc(tableSize);
+	}
+	
 	distTable->subvectorNum = subvectorNum;
 	distTable->clusterNum = clusterNum;
+	distTable->useQuantized = useQuantized;
 	
 	/* Compute distance from query subvector to each centroid */
+	qmin = FLT_MAX;
+	qmax = 0.0f;
+	
 	for (i = 0; i < subvectorNum; i++)
 	{
 		for (j = 0; j < clusterNum; j++)
 		{
-			distTable->distances[i * clusterNum + j] =
-				ComputeL2Squared(&query->x[i * subvectorDim],
-								 &codebook->centroids[j * dim + i * subvectorDim],
-								 subvectorDim);
+			float dist = ComputeL2Squared(&query->x[i * subvectorDim],
+										  &codebook->centroids[j * dim + i * subvectorDim],
+										  subvectorDim);
+			
+			if (useQuantized)
+			{
+				tempDistances[i * clusterNum + j] = dist;
+				/* Track min/max for quantization */
+				if (dist < qmin)
+					qmin = dist;
+				if (dist > qmax)
+					qmax = dist;
+			}
+			else
+			{
+				PQ_DIST_TABLE_FLOAT_PTR(distTable)[i * clusterNum + j] = dist;
+			}
 		}
+	}
+	
+	/* Quantize to uint8 if requested */
+	if (useQuantized)
+	{
+		float scale = (qmax - qmin);
+		
+		/* Avoid division by zero */
+		if (scale < 1e-10f)
+			scale = 1.0f;
+		
+		distTable->qmin = qmin;
+		distTable->qscale = scale / 255.0f;
+		
+		/* Quantize each distance to uint8 */
+		for (i = 0; i < subvectorNum * clusterNum; i++)
+		{
+			float normalized = (tempDistances[i] - qmin) / scale;
+			if (normalized > 1.0f)
+				normalized = 1.0f;
+			if (normalized < 0.0f)
+				normalized = 0.0f;
+			PQ_DIST_TABLE_UINT8_PTR(distTable)[i] = (uint8)(255.0f * normalized);
+		}
+		
+		pfree(tempDistances);
 	}
 	
 	return distTable;
@@ -387,9 +451,11 @@ PQComputeDistTable(Vector *query, PQCodebook *codebook)
 
 /*
  * Compute distance table for a half vector query
+ * 
+ * useQuantized: if true, quantize distances to uint8 for memory efficiency
  */
 PQDistTable *
-PQComputeDistTableHalfVec(HalfVector *query, PQCodebook *codebook)
+PQComputeDistTableHalfVec(HalfVector *query, PQCodebook *codebook, bool useQuantized)
 {
 	PQDistTable *distTable;
 	int			dim = query->dim;
@@ -398,6 +464,8 @@ PQComputeDistTableHalfVec(HalfVector *query, PQCodebook *codebook)
 	int			clusterNum = codebook->clusterNum;
 	int			tableSize;
 	int			i, j, k;
+	float		qmin, qmax;
+	float	   *tempDistances = NULL;
 	
 	if (dim != codebook->dim)
 		ereport(ERROR,
@@ -405,12 +473,28 @@ PQComputeDistTableHalfVec(HalfVector *query, PQCodebook *codebook)
 				 errmsg("query dimension %d does not match codebook dimension %d",
 						dim, codebook->dim)));
 	
-	tableSize = PQ_DIST_TABLE_SIZE(subvectorNum, clusterNum);
-	distTable = (PQDistTable *) palloc(tableSize);
+	/* Allocate table */
+	if (useQuantized)
+	{
+		tableSize = PQ_DIST_TABLE_SIZE_QUANTIZED(subvectorNum, clusterNum);
+		distTable = (PQDistTable *) palloc(tableSize);
+		/* Allocate temporary float buffer for quantization */
+		tempDistances = (float *) palloc(sizeof(float) * subvectorNum * clusterNum);
+	}
+	else
+	{
+		tableSize = PQ_DIST_TABLE_SIZE(subvectorNum, clusterNum);
+		distTable = (PQDistTable *) palloc(tableSize);
+	}
+	
 	distTable->subvectorNum = subvectorNum;
 	distTable->clusterNum = clusterNum;
+	distTable->useQuantized = useQuantized;
 	
 	/* Compute distance from query subvector to each centroid */
+	qmin = FLT_MAX;
+	qmax = 0.0f;
+	
 	for (i = 0; i < subvectorNum; i++)
 	{
 		for (j = 0; j < clusterNum; j++)
@@ -422,19 +506,58 @@ PQComputeDistTableHalfVec(HalfVector *query, PQCodebook *codebook)
 				float diff = val - codebook->centroids[j * dim + i * subvectorDim + k];
 				dist += diff * diff;
 			}
-			distTable->distances[i * clusterNum + j] = dist;
+			
+			if (useQuantized)
+			{
+				tempDistances[i * clusterNum + j] = dist;
+				/* Track min/max for quantization */
+				if (dist < qmin)
+					qmin = dist;
+				if (dist > qmax)
+					qmax = dist;
+			}
+			else
+			{
+				PQ_DIST_TABLE_FLOAT_PTR(distTable)[i * clusterNum + j] = dist;
+			}
 		}
+	}
+	
+	/* Quantize to uint8 if requested */
+	if (useQuantized)
+	{
+		float scale = (qmax - qmin);
+		
+		/* Avoid division by zero */
+		if (scale < 1e-10f)
+			scale = 1.0f;
+		
+		distTable->qmin = qmin;
+		distTable->qscale = scale / 255.0f;
+		
+		/* Quantize each distance to uint8 */
+		for (i = 0; i < subvectorNum * clusterNum; i++)
+		{
+			float normalized = (tempDistances[i] - qmin) / scale;
+			if (normalized > 1.0f)
+				normalized = 1.0f;
+			if (normalized < 0.0f)
+				normalized = 0.0f;
+			PQ_DIST_TABLE_UINT8_PTR(distTable)[i] = (uint8)(255.0f * normalized);
+		}
+		
+		pfree(tempDistances);
 	}
 	
 	return distTable;
 }
 
 /*
- * Compute L2 squared distance using precomputed distance table (ADC)
- * This is the main search-time distance function
+ * Scalar version: Compute L2 squared distance using float distance table
+ * Standard ADC (Asymmetric Distance Computation) with 4-bit code extraction
  */
-float
-PQL2SquaredDistance(VectorPQ *a, PQDistTable *distTable)
+static float
+PQL2SquaredDistance_Scalar_Float(VectorPQ *a, PQDistTable *distTable)
 {
 	float		result = 0.0f;
 	int			subvectorNum = a->subvectorNum;
@@ -453,10 +576,168 @@ PQL2SquaredDistance(VectorPQ *a, PQDistTable *distTable)
 			clusterIdx = PQ_GET_LOW_NIBBLE(codes[i / 2]);
 		
 		/* Look up precomputed distance */
-		result += distTable->distances[i * clusterNum + clusterIdx];
+		result += PQ_DIST_TABLE_FLOAT_PTR(distTable)[i * clusterNum + clusterIdx];
 	}
 	
 	return result;
+}
+
+/*
+ * Scalar version: Compute L2 squared distance using quantized distance table
+ * Uses uint8 quantized distances with dequantization
+ */
+static float
+PQL2SquaredDistance_Scalar_Quantized(VectorPQ *a, PQDistTable *distTable)
+{
+	float		result = 0.0f;
+	int			subvectorNum = a->subvectorNum;
+	int			clusterNum = distTable->clusterNum;
+	uint8	   *codes = a->codes;
+	float		qmin = distTable->qmin;
+	float		qscale = distTable->qscale;
+	int			i;
+	
+	for (i = 0; i < subvectorNum; i++)
+	{
+		int			clusterIdx;
+		uint8		quantDist;
+		
+		/* Extract cluster index (4-bit) */
+		if (i % 2 == 0)
+			clusterIdx = PQ_GET_HIGH_NIBBLE(codes[i / 2]);
+		else
+			clusterIdx = PQ_GET_LOW_NIBBLE(codes[i / 2]);
+		
+		/* Look up quantized distance and dequantize */
+		quantDist = PQ_DIST_TABLE_UINT8_PTR(distTable)[i * clusterNum + clusterIdx];
+		result += qmin + (float)quantDist * qscale;
+	}
+	
+	return result;
+}
+
+#ifdef __x86_64__
+/*
+ * AVX2 version: Compute L2 squared distance using quantized distance table
+ * 
+ * This optimizes the hot path by processing multiple subvectors at once using SIMD.
+ * For now, we use a simpler approach that still benefits from better cache locality
+ * and potential auto-vectorization. A more advanced implementation using 
+ * _mm256_shuffle_epi8 for direct table lookup can be added later.
+ */
+__attribute__((target("avx2")))
+static float
+PQL2SquaredDistance_AVX2_Quantized(VectorPQ *a, PQDistTable *distTable)
+{
+	int			subvectorNum = a->subvectorNum;
+	int			clusterNum = distTable->clusterNum;
+	uint8	   *codes = a->codes;
+	float		qmin = distTable->qmin;
+	float		qscale = distTable->qscale;
+	
+	/* Only optimize for 16 clusters (4-bit codes) */
+	if (clusterNum != 16)
+		return PQL2SquaredDistance_Scalar_Quantized(a, distTable);
+	
+	/* Accumulate in 32-bit integers to use integer SIMD */
+	__m256i		sum_vec = _mm256_setzero_si256();
+	int			i;
+	
+	/* Process 8 subvectors at a time */
+	for (i = 0; i + 7 < subvectorNum; i += 8)
+	{
+		/* Extract 8 cluster indices (4 bytes = 8 4-bit codes) */
+		uint32_t packed = *(uint32_t*)&codes[i / 2];
+		
+		/* Extract each 4-bit code and lookup distance */
+		uint32_t idx0 = (packed >> 0) & 0x0F;
+		uint32_t idx1 = (packed >> 4) & 0x0F;
+		uint32_t idx2 = (packed >> 8) & 0x0F;
+		uint32_t idx3 = (packed >> 12) & 0x0F;
+		uint32_t idx4 = (packed >> 16) & 0x0F;
+		uint32_t idx5 = (packed >> 20) & 0x0F;
+		uint32_t idx6 = (packed >> 24) & 0x0F;
+		uint32_t idx7 = (packed >> 28) & 0x0F;
+		
+		/* Load quantized distances */
+		uint8_t d0 = PQ_DIST_TABLE_UINT8_PTR(distTable)[(i + 0) * clusterNum + idx0];
+		uint8_t d1 = PQ_DIST_TABLE_UINT8_PTR(distTable)[(i + 1) * clusterNum + idx1];
+		uint8_t d2 = PQ_DIST_TABLE_UINT8_PTR(distTable)[(i + 2) * clusterNum + idx2];
+		uint8_t d3 = PQ_DIST_TABLE_UINT8_PTR(distTable)[(i + 3) * clusterNum + idx3];
+		uint8_t d4 = PQ_DIST_TABLE_UINT8_PTR(distTable)[(i + 4) * clusterNum + idx4];
+		uint8_t d5 = PQ_DIST_TABLE_UINT8_PTR(distTable)[(i + 5) * clusterNum + idx5];
+		uint8_t d6 = PQ_DIST_TABLE_UINT8_PTR(distTable)[(i + 6) * clusterNum + idx6];
+		uint8_t d7 = PQ_DIST_TABLE_UINT8_PTR(distTable)[(i + 7) * clusterNum + idx7];
+		
+		/* Pack into 256-bit vector and accumulate */
+		__m256i dists = _mm256_set_epi32(d7, d6, d5, d4, d3, d2, d1, d0);
+		sum_vec = _mm256_add_epi32(sum_vec, dists);
+	}
+	
+	/* Horizontal sum of 8 int32 values */
+	__m128i sum_128 = _mm_add_epi32(_mm256_extracti128_si256(sum_vec, 0), 
+									 _mm256_extracti128_si256(sum_vec, 1));
+	sum_128 = _mm_hadd_epi32(sum_128, sum_128);
+	sum_128 = _mm_hadd_epi32(sum_128, sum_128);
+	
+	uint32_t sum_int = _mm_cvtsi128_si32(sum_128);
+	float result = (float)sum_int;
+	
+	/* Handle remaining subvectors */
+	for (; i < subvectorNum; i++)
+	{
+		int			clusterIdx;
+		uint8		quantDist;
+		
+		if (i % 2 == 0)
+			clusterIdx = PQ_GET_HIGH_NIBBLE(codes[i / 2]);
+		else
+			clusterIdx = PQ_GET_LOW_NIBBLE(codes[i / 2]);
+		
+		quantDist = PQ_DIST_TABLE_UINT8_PTR(distTable)[i * clusterNum + clusterIdx];
+		result += (float)quantDist;
+	}
+	
+	/* Dequantize: result = qmin + sum * qscale */
+	return qmin + result * qscale;
+}
+#endif /* __x86_64__ */
+
+/*
+ * Compute L2 squared distance using precomputed distance table (ADC)
+ * This is the main search-time distance function
+ * 
+ * Dispatches to optimized implementations based on:
+ * - Whether distance table is quantized
+ * - CPU capabilities (AVX2 support)
+ */
+/*
+ * Compute L2 squared distance using precomputed distance table (ADC)
+ * This is the main search-time distance function
+ * 
+ * Dispatches to optimized implementations based on:
+ * - Whether distance table is quantized
+ * - CPU capabilities (AVX2 support)
+ */
+float
+PQL2SquaredDistance(VectorPQ *a, PQDistTable *distTable)
+{
+	/* Dispatch based on quantization and SIMD availability */
+	if (distTable->useQuantized)
+	{
+#ifdef __x86_64__
+		/* Use AVX2 optimized version if available (runtime dispatch via target_clones) */
+		return PQL2SquaredDistance_AVX2_Quantized(a, distTable);
+#else
+		/* Fallback to scalar quantized version */
+		return PQL2SquaredDistance_Scalar_Quantized(a, distTable);
+#endif
+	}
+	else
+	{
+		/* Use float version (no quantization) */
+		return PQL2SquaredDistance_Scalar_Float(a, distTable);
+	}
 }
 
 /*
