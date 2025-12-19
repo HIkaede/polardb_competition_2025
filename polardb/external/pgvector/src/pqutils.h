@@ -84,7 +84,6 @@ typedef struct VectorPQ
 {
 	int32		vl_len_;		/* varlena header */
 	int16		dim;			/* original dimension */
-	int16		unused;			/* reserved for quantization type (2 for PQ) */
 	int16		subvectorNum;	/* number of subvectors */
 	uint8		codes[FLEXIBLE_ARRAY_MEMBER];  /* cluster indices */
 }			VectorPQ;

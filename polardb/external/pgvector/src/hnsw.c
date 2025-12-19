@@ -37,7 +37,6 @@ int			hnsw_ef_search;
 int			hnsw_iterative_scan;
 int			hnsw_max_scan_tuples;
 double		hnsw_scan_mem_multiplier;
-bool		hnsw_pq_use_quantized_table;
 int			hnsw_lock_tranche_id;
 static relopt_kind hnsw_relopt_kind;
 
@@ -115,11 +114,6 @@ HnswInit(void)
 	DefineCustomRealVariable("hnsw.scan_mem_multiplier", "Sets the multiple of work_mem to use for iterative scans",
 							 NULL, &hnsw_scan_mem_multiplier,
 							 1, 1, 1000, PGC_USERSET, 0, NULL, NULL, NULL);
-
-	DefineCustomBoolVariable("hnsw.pq_use_quantized_table", "Use quantized distance table for PQ to improve cache efficiency",
-							 "When enabled, distance tables are quantized to uint8 for better memory bandwidth.",
-							 &hnsw_pq_use_quantized_table,
-							 true, PGC_USERSET, 0, NULL, NULL, NULL);
 
 	MarkGUCPrefixReserved("hnsw");
 }
