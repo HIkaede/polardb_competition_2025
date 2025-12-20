@@ -632,21 +632,22 @@ HnswGetDistance(Datum a, Datum b, HnswSupport * support, PQDistTable *pq_dist)
 	{
 		Vector *vecB = (Vector *) DatumGetPointer(b);
 		
-		/* Check if b is PQ encoded (using unused field as marker) */
-		if (vecB->unused == support->pqCodebook->subvectorNum)
+		/* Check if b is PQ encoded by checking encoding field in unused position
+		 * PQ_ENCODING_STANDARD (1) or PQ_ENCODING_SHUFFLE (2) indicates PQ encoding
+		 */
+		if (vecB->unused == PQ_ENCODING_STANDARD || vecB->unused == PQ_ENCODING_SHUFFLE)
 		{
 			VectorPQ *pqB = (VectorPQ *) vecB;
 			
 			/* Use ADC if we have precomputed distance table */
-			if (pq_dist != NULL && pqB->subvectorNum == pq_dist->subvectorNum)
+			if (pq_dist != NULL)
 			{
 				return (double) PQL2SquaredDistance(pqB, pq_dist);
 			}
 			
 			/* Fallback: both PQ encoded, use SDC */
 			VectorPQ *pqA = (VectorPQ *) DatumGetPointer(a);
-			if (pqA->subvectorNum == support->pqCodebook->subvectorNum &&
-				pqB->subvectorNum == support->pqCodebook->subvectorNum)
+			if (PQ_GET_ENCODING(pqA) == PQ_ENCODING_STANDARD || PQ_GET_ENCODING(pqA) == PQ_ENCODING_SHUFFLE)
 			{
 				return (double) PQL2SquaredDistancePQ(pqA, pqB, support->pqCodebook);
 			}

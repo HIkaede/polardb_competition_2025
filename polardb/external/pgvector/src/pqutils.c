@@ -254,11 +254,11 @@ PQEncodeVector(Vector *v, PQCodebook *codebook)
 	pq = (VectorPQ *) palloc0(encodedSize);
 	SET_VARSIZE(pq, encodedSize);
 	pq->dim = dim;
-	pq->subvectorNum = subvectorNum;
+	PQ_SET_ENCODING(pq, PQ_ENCODING_SHUFFLE);  /* Use shuffle-optimized encoding */
 	
 	codes = pq->codes;
 	
-	/* Encode each subvector */
+	/* Encode each subvector with batch reordering for SIMD optimization */
 	for (i = 0; i < subvectorNum; i++)
 	{
 		float		minDist = FLT_MAX;
@@ -277,11 +277,28 @@ PQEncodeVector(Vector *v, PQCodebook *codebook)
 			}
 		}
 		
-		/* Pack two cluster indices into one byte (4-bit each) */
-		if (i % 2 == 0)
-			codes[i / 2] = (bestCluster & 0x0F) << 4;
+		/* Pack with shuffle-optimized reordering:
+		 * When CLUSTER_NUM == 16 (4-bit codes), reorder indices to align with SIMD shuffle
+		 * Standard order: [sv0_hi, sv1_lo, sv2_hi, sv3_lo, ...]
+		 * Shuffle order:  [sv0_hi, sv2_hi, sv1_lo, sv3_lo, ...] (when PQ_BATCH=2)
+		 */
+		if (clusterNum == 16 && PQ_BATCH > 1)
+		{
+			size_t index = PQ_SHUFFLE_INDEX(i, PQ_BATCH);
+			
+			if (i % (PQ_BATCH << 1) >= PQ_BATCH)
+				codes[index] = (codes[index] & 0xF0) | (bestCluster & 0x0F);  /* Low nibble */
+			else
+				codes[index] = (codes[index] & 0x0F) | ((bestCluster & 0x0F) << 4);  /* High nibble */
+		}
 		else
-			codes[i / 2] |= (bestCluster & 0x0F);
+		{
+			/* Standard sequential packing (fallback) */
+			if (i % 2 == 0)
+				codes[i / 2] = (bestCluster & 0x0F) << 4;
+			else
+				codes[i / 2] |= (bestCluster & 0x0F);
+		}
 	}
 	
 	return pq;
@@ -312,11 +329,11 @@ PQEncodeHalfVector(HalfVector *v, PQCodebook *codebook)
 	pq = (VectorPQ *) palloc0(encodedSize);
 	SET_VARSIZE(pq, encodedSize);
 	pq->dim = dim;
-	pq->subvectorNum = subvectorNum;
+	PQ_SET_ENCODING(pq, PQ_ENCODING_SHUFFLE);  /* Use shuffle-optimized encoding */
 	
 	codes = pq->codes;
 	
-	/* Encode each subvector */
+	/* Encode each subvector with batch reordering for SIMD optimization */
 	for (i = 0; i < subvectorNum; i++)
 	{
 		float		minDist = FLT_MAX;
@@ -339,11 +356,24 @@ PQEncodeHalfVector(HalfVector *v, PQCodebook *codebook)
 			}
 		}
 		
-		/* Pack two cluster indices into one byte */
-		if (i % 2 == 0)
-			codes[i / 2] = (bestCluster & 0x0F) << 4;
+		/* Pack with shuffle-optimized reordering (same as PQEncodeVector) */
+		if (clusterNum == 16 && PQ_BATCH > 1)
+		{
+			size_t index = PQ_SHUFFLE_INDEX(i, PQ_BATCH);
+			
+			if (i % (PQ_BATCH << 1) >= PQ_BATCH)
+				codes[index] = (codes[index] & 0xF0) | (bestCluster & 0x0F);  /* Low nibble */
+			else
+				codes[index] = (codes[index] & 0x0F) | ((bestCluster & 0x0F) << 4);  /* High nibble */
+		}
 		else
-			codes[i / 2] |= (bestCluster & 0x0F);
+		{
+			/* Standard sequential packing (fallback) */
+			if (i % 2 == 0)
+				codes[i / 2] = (bestCluster & 0x0F) << 4;
+			else
+				codes[i / 2] |= (bestCluster & 0x0F);
+		}
 	}
 	
 	return pq;
@@ -555,25 +585,40 @@ PQComputeDistTableHalfVec(HalfVector *query, PQCodebook *codebook, bool useQuant
 /*
  * Scalar version: Compute L2 squared distance using float distance table
  * Standard ADC (Asymmetric Distance Computation) with 4-bit code extraction
+ * Supports both standard and shuffle-encoded formats
  */
 static float
 PQL2SquaredDistance_Scalar_Float(VectorPQ *a, PQDistTable *distTable)
 {
 	float		result = 0.0f;
-	int			subvectorNum = a->subvectorNum;
+	int			subvectorNum = distTable->subvectorNum;
 	int			clusterNum = distTable->clusterNum;
 	uint8	   *codes = a->codes;
 	int			i;
+	bool		isShuffleEncoded = (PQ_GET_ENCODING(a) == PQ_ENCODING_SHUFFLE);
 	
 	for (i = 0; i < subvectorNum; i++)
 	{
 		int			clusterIdx;
 		
-		/* Extract cluster index (4-bit) */
-		if (i % 2 == 0)
-			clusterIdx = PQ_GET_HIGH_NIBBLE(codes[i / 2]);
+		/* Extract cluster index (4-bit) - format depends on encoding */
+		if (isShuffleEncoded && clusterNum == 16 && PQ_BATCH > 1)
+		{
+			/* Shuffle-encoded format: use reordered indexing */
+			size_t byteIdx = PQ_SHUFFLE_INDEX(i, PQ_BATCH);
+			if (i % (PQ_BATCH << 1) >= PQ_BATCH)
+				clusterIdx = codes[byteIdx] & 0x0F;  /* Low nibble */
+			else
+				clusterIdx = (codes[byteIdx] >> 4) & 0x0F;  /* High nibble */
+		}
 		else
-			clusterIdx = PQ_GET_LOW_NIBBLE(codes[i / 2]);
+		{
+			/* Standard sequential format */
+			if (i % 2 == 0)
+				clusterIdx = PQ_GET_HIGH_NIBBLE(codes[i / 2]);
+			else
+				clusterIdx = PQ_GET_LOW_NIBBLE(codes[i / 2]);
+		}
 		
 		/* Look up precomputed distance */
 		result += PQ_DIST_TABLE_FLOAT_PTR(distTable)[i * clusterNum + clusterIdx];
@@ -585,28 +630,43 @@ PQL2SquaredDistance_Scalar_Float(VectorPQ *a, PQDistTable *distTable)
 /*
  * Scalar version: Compute L2 squared distance using quantized distance table
  * Uses uint8 quantized distances with dequantization
+ * Supports both standard and shuffle-encoded formats
  */
 static float
 PQL2SquaredDistance_Scalar_Quantized(VectorPQ *a, PQDistTable *distTable)
 {
 	float		result = 0.0f;
-	int			subvectorNum = a->subvectorNum;
+	int			subvectorNum = distTable->subvectorNum;
 	int			clusterNum = distTable->clusterNum;
 	uint8	   *codes = a->codes;
 	float		qmin = distTable->qmin;
 	float		qscale = distTable->qscale;
 	int			i;
+	bool		isShuffleEncoded = (PQ_GET_ENCODING(a) == PQ_ENCODING_SHUFFLE);
 	
 	for (i = 0; i < subvectorNum; i++)
 	{
 		int			clusterIdx;
 		uint8		quantDist;
 		
-		/* Extract cluster index (4-bit) */
-		if (i % 2 == 0)
-			clusterIdx = PQ_GET_HIGH_NIBBLE(codes[i / 2]);
+		/* Extract cluster index (4-bit) - format depends on encoding */
+		if (isShuffleEncoded && clusterNum == 16 && PQ_BATCH > 1)
+		{
+			/* Shuffle-encoded format: use reordered indexing */
+			size_t byteIdx = PQ_SHUFFLE_INDEX(i, PQ_BATCH);
+			if (i % (PQ_BATCH << 1) >= PQ_BATCH)
+				clusterIdx = codes[byteIdx] & 0x0F;  /* Low nibble */
+			else
+				clusterIdx = (codes[byteIdx] >> 4) & 0x0F;  /* High nibble */
+		}
 		else
-			clusterIdx = PQ_GET_LOW_NIBBLE(codes[i / 2]);
+		{
+			/* Standard sequential format */
+			if (i % 2 == 0)
+				clusterIdx = PQ_GET_HIGH_NIBBLE(codes[i / 2]);
+			else
+				clusterIdx = PQ_GET_LOW_NIBBLE(codes[i / 2]);
+		}
 		
 		/* Look up quantized distance and dequantize */
 		quantDist = PQ_DIST_TABLE_UINT8_PTR(distTable)[i * clusterNum + clusterIdx];
@@ -629,7 +689,7 @@ __attribute__((target("avx2")))
 static float
 PQL2SquaredDistance_AVX2_Quantized(VectorPQ *a, PQDistTable *distTable)
 {
-	int			subvectorNum = a->subvectorNum;
+	int			subvectorNum = distTable->subvectorNum;
 	int			clusterNum = distTable->clusterNum;
 	uint8	   *codes = a->codes;
 	float		qmin = distTable->qmin;
@@ -701,6 +761,113 @@ PQL2SquaredDistance_AVX2_Quantized(VectorPQ *a, PQDistTable *distTable)
 	/* Dequantize: result = qmin + sum * qscale */
 	return qmin + result * qscale;
 }
+
+/*
+ * AVX2 Shuffle version: Compute L2 squared distance using shuffle-based table lookup
+ * 
+ * This version uses _mm256_shuffle_epi8 to perform lookups directly in SIMD registers,
+ * eliminating memory access latency. Requires shuffle-encoded VectorPQ format.
+ * 
+ * Key optimization: Distance table (16 bytes per subvector) fits in XMM register,
+ * allowing direct register-to-register shuffle operations.
+ */
+__attribute__((target("avx2")))
+static float
+PQL2SquaredDistance_AVX2_Shuffle(VectorPQ *a, PQDistTable *distTable)
+{
+	int			subvectorNum = distTable->subvectorNum;
+	int			clusterNum = distTable->clusterNum;
+	uint8	   *codes = a->codes;
+	uint8	   *distData = PQ_DIST_TABLE_UINT8_PTR(distTable);
+	float		qmin = distTable->qmin;
+	float		qscale = distTable->qscale;
+	
+	/* Only optimize for 16 clusters (4-bit codes) with shuffle encoding */
+	if (clusterNum != 16 || PQ_GET_ENCODING(a) != PQ_ENCODING_SHUFFLE)
+		return PQL2SquaredDistance_Scalar_Quantized(a, distTable);
+	
+	/* Accumulate in 32-bit integers */
+	__m256i		sum_vec = _mm256_setzero_si256();
+	int			i;
+	
+	/* Process subvectors in batches aligned to shuffle encoding */
+	/* Each iteration processes 4 subvectors (2 bytes of codes = 4 nibbles) */
+	for (i = 0; i + 3 < subvectorNum; i += 4)
+	{
+		/* Load distance tables for 4 consecutive subvectors into 128-bit lanes
+		 * Each subvector has 16 uint8 distances (one per cluster)
+		 */
+		__m128i table0 = _mm_loadu_si128((__m128i*)&distData[(i + 0) * 16]);
+		__m128i table1 = _mm_loadu_si128((__m128i*)&distData[(i + 1) * 16]);
+		__m128i table2 = _mm_loadu_si128((__m128i*)&distData[(i + 2) * 16]);
+		__m128i table3 = _mm_loadu_si128((__m128i*)&distData[(i + 3) * 16]);
+		
+		/* Load 2 bytes of encoded indices (4 nibbles = 4 subvector indices)
+		 * Shuffle encoding ensures these are properly aligned
+		 */
+		uint8_t code0 = codes[i / 2];
+		uint8_t code1 = codes[i / 2 + 1];
+		
+		/* Extract 4-bit indices from shuffle-encoded format */
+		uint8_t idx0 = (code0 >> 4) & 0x0F;  /* High nibble */
+		uint8_t idx1 = (code1 >> 4) & 0x0F;  /* High nibble */
+		uint8_t idx2 = code0 & 0x0F;         /* Low nibble */
+		uint8_t idx3 = code1 & 0x0F;         /* Low nibble */
+		
+		/* Create shuffle masks (broadcast index to all 16 bytes)
+		 * _mm_shuffle_epi8 will use these to extract distances
+		 */
+		__m128i mask0 = _mm_set1_epi8(idx0);
+		__m128i mask1 = _mm_set1_epi8(idx1);
+		__m128i mask2 = _mm_set1_epi8(idx2);
+		__m128i mask3 = _mm_set1_epi8(idx3);
+		
+		/* Shuffle to lookup distances (only byte 0 of result is valid) */
+		__m128i dist0 = _mm_shuffle_epi8(table0, mask0);
+		__m128i dist1 = _mm_shuffle_epi8(table1, mask1);
+		__m128i dist2 = _mm_shuffle_epi8(table2, mask2);
+		__m128i dist3 = _mm_shuffle_epi8(table3, mask3);
+		
+		/* Extract first byte (the looked-up distance) */
+		uint32_t d0 = _mm_cvtsi128_si32(dist0) & 0xFF;
+		uint32_t d1 = _mm_cvtsi128_si32(dist1) & 0xFF;
+		uint32_t d2 = _mm_cvtsi128_si32(dist2) & 0xFF;
+		uint32_t d3 = _mm_cvtsi128_si32(dist3) & 0xFF;
+		
+		/* Accumulate to sum */
+		__m256i dists = _mm256_setr_epi32(d0, d1, d2, d3, 0, 0, 0, 0);
+		sum_vec = _mm256_add_epi32(sum_vec, dists);
+	}
+	
+	/* Horizontal sum */
+	__m128i sum_128 = _mm_add_epi32(_mm256_extracti128_si256(sum_vec, 0), 
+									 _mm256_extracti128_si256(sum_vec, 1));
+	sum_128 = _mm_hadd_epi32(sum_128, sum_128);
+	sum_128 = _mm_hadd_epi32(sum_128, sum_128);
+	
+	uint32_t sum_int = _mm_cvtsi128_si32(sum_128);
+	float result = (float)sum_int;
+	
+	/* Handle remaining subvectors (scalar fallback) */
+	for (; i < subvectorNum; i++)
+	{
+		int			clusterIdx;
+		uint8		quantDist;
+		
+		/* Extract index from shuffle-encoded format */
+		size_t byteIdx = PQ_SHUFFLE_INDEX(i, PQ_BATCH);
+		if (i % (PQ_BATCH << 1) >= PQ_BATCH)
+			clusterIdx = codes[byteIdx] & 0x0F;  /* Low nibble */
+		else
+			clusterIdx = (codes[byteIdx] >> 4) & 0x0F;  /* High nibble */
+		
+		quantDist = distData[i * clusterNum + clusterIdx];
+		result += (float)quantDist;
+	}
+	
+	/* Dequantize: result = qmin + sum * qscale */
+	return qmin + result * qscale;
+}
 #endif /* __x86_64__ */
 
 /*
@@ -716,6 +883,7 @@ PQL2SquaredDistance_AVX2_Quantized(VectorPQ *a, PQDistTable *distTable)
  * This is the main search-time distance function
  * 
  * Dispatches to optimized implementations based on:
+ * - VectorPQ encoding format (shuffle vs standard)
  * - Whether distance table is quantized
  * - CPU capabilities (AVX2 support)
  */
@@ -726,8 +894,11 @@ PQL2SquaredDistance(VectorPQ *a, PQDistTable *distTable)
 	if (distTable->useQuantized)
 	{
 #ifdef __x86_64__
-		/* Use AVX2 optimized version if available (runtime dispatch via target_clones) */
-		return PQL2SquaredDistance_AVX2_Quantized(a, distTable);
+		/* Use shuffle-optimized version for shuffle-encoded vectors */
+		if (PQ_GET_ENCODING(a) == PQ_ENCODING_SHUFFLE)
+			return PQL2SquaredDistance_AVX2_Shuffle(a, distTable);
+		else
+			return PQL2SquaredDistance_AVX2_Quantized(a, distTable);
 #else
 		/* Fallback to scalar quantized version */
 		return PQL2SquaredDistance_Scalar_Quantized(a, distTable);
@@ -748,27 +919,48 @@ float
 PQL2SquaredDistancePQ(VectorPQ *a, VectorPQ *b, PQCodebook *codebook)
 {
 	float		result = 0.0f;
-	int			subvectorNum = a->subvectorNum;
+	int			subvectorNum = codebook->subvectorNum;
 	int			subvectorDim = codebook->subvectorDim;
 	int			dim = codebook->dim;
+	int			clusterNum = codebook->clusterNum;
 	uint8	   *codesA = a->codes;
 	uint8	   *codesB = b->codes;
+	bool		isShuffleEncoded = (PQ_GET_ENCODING(a) == PQ_ENCODING_SHUFFLE);
 	int			i;
 	
 	for (i = 0; i < subvectorNum; i++)
 	{
 		int			clusterA, clusterB;
 		
-		/* Extract cluster indices */
-		if (i % 2 == 0)
+		/* Extract cluster indices - format depends on encoding */
+		if (isShuffleEncoded && clusterNum == 16 && PQ_BATCH > 1)
 		{
-			clusterA = PQ_GET_HIGH_NIBBLE(codesA[i / 2]);
-			clusterB = PQ_GET_HIGH_NIBBLE(codesB[i / 2]);
+			/* Shuffle-encoded format */
+			size_t byteIdx = PQ_SHUFFLE_INDEX(i, PQ_BATCH);
+			if (i % (PQ_BATCH << 1) >= PQ_BATCH)
+			{
+				clusterA = codesA[byteIdx] & 0x0F;
+				clusterB = codesB[byteIdx] & 0x0F;
+			}
+			else
+			{
+				clusterA = (codesA[byteIdx] >> 4) & 0x0F;
+				clusterB = (codesB[byteIdx] >> 4) & 0x0F;
+			}
 		}
 		else
 		{
-			clusterA = PQ_GET_LOW_NIBBLE(codesA[i / 2]);
-			clusterB = PQ_GET_LOW_NIBBLE(codesB[i / 2]);
+			/* Standard sequential format */
+			if (i % 2 == 0)
+			{
+				clusterA = PQ_GET_HIGH_NIBBLE(codesA[i / 2]);
+				clusterB = PQ_GET_HIGH_NIBBLE(codesB[i / 2]);
+			}
+			else
+			{
+				clusterA = PQ_GET_LOW_NIBBLE(codesA[i / 2]);
+				clusterB = PQ_GET_LOW_NIBBLE(codesB[i / 2]);
+			}
 		}
 		
 		/* Compute distance between centroids */
@@ -782,6 +974,7 @@ PQL2SquaredDistancePQ(VectorPQ *a, VectorPQ *b, PQCodebook *codebook)
 
 /*
  * Rerank: compute exact L2 distance by reconstructing vector
+ * Supports both standard and shuffle-encoded formats
  */
 float
 PQRerankL2Distance(VectorPQ *pq, Vector *originalQuery, PQCodebook *codebook)
@@ -790,18 +983,33 @@ PQRerankL2Distance(VectorPQ *pq, Vector *originalQuery, PQCodebook *codebook)
 	int			dim = codebook->dim;
 	int			subvectorNum = codebook->subvectorNum;
 	int			subvectorDim = codebook->subvectorDim;
+	int			clusterNum = codebook->clusterNum;
 	uint8	   *codes = pq->codes;
+	bool		isShuffleEncoded = (PQ_GET_ENCODING(pq) == PQ_ENCODING_SHUFFLE);
 	int			i, k;
 	
 	for (i = 0; i < subvectorNum; i++)
 	{
 		int			clusterIdx;
 		
-		/* Extract cluster index */
-		if (i % 2 == 0)
-			clusterIdx = PQ_GET_HIGH_NIBBLE(codes[i / 2]);
+		/* Extract cluster index - format depends on encoding */
+		if (isShuffleEncoded && clusterNum == 16 && PQ_BATCH > 1)
+		{
+			/* Shuffle-encoded format: use reordered indexing */
+			size_t byteIdx = PQ_SHUFFLE_INDEX(i, PQ_BATCH);
+			if (i % (PQ_BATCH << 1) >= PQ_BATCH)
+				clusterIdx = codes[byteIdx] & 0x0F;  /* Low nibble */
+			else
+				clusterIdx = (codes[byteIdx] >> 4) & 0x0F;  /* High nibble */
+		}
 		else
-			clusterIdx = PQ_GET_LOW_NIBBLE(codes[i / 2]);
+		{
+			/* Standard sequential format */
+			if (i % 2 == 0)
+				clusterIdx = PQ_GET_HIGH_NIBBLE(codes[i / 2]);
+			else
+				clusterIdx = PQ_GET_LOW_NIBBLE(codes[i / 2]);
+		}
 		
 		/* Compute distance between query and centroid */
 		for (k = 0; k < subvectorDim; k++)
@@ -907,31 +1115,52 @@ PQGenerateSDCTable(PQCodebook *codebook)
 /*
  * Compute SDC distance between two PQ encoded vectors
  * Uses precomputed SDC table for fast lookup
+ * Supports both standard and shuffle-encoded formats
  */
 float
 PQSDCDistance(VectorPQ *a, VectorPQ *b, PQSDCTable *sdcTable)
 {
 	uint32		result = 0;
-	int			subvectorNum = a->subvectorNum;
+	int			subvectorNum = sdcTable->subvectorNum;
 	int			clusterNum = sdcTable->clusterNum;
 	uint8	   *codesA = a->codes;
 	uint8	   *codesB = b->codes;
+	bool		isShuffleEncoded = (PQ_GET_ENCODING(a) == PQ_ENCODING_SHUFFLE);
 	int			i;
 	
 	for (i = 0; i < subvectorNum; i++)
 	{
 		int			clusterA, clusterB;
 		
-		/* Extract cluster indices (4-bit each) */
-		if (i % 2 == 0)
+		/* Extract cluster indices - format depends on encoding */
+		if (isShuffleEncoded && clusterNum == 16 && PQ_BATCH > 1)
 		{
-			clusterA = PQ_GET_HIGH_NIBBLE(codesA[i / 2]);
-			clusterB = PQ_GET_HIGH_NIBBLE(codesB[i / 2]);
+			/* Shuffle-encoded format */
+			size_t byteIdx = PQ_SHUFFLE_INDEX(i, PQ_BATCH);
+			if (i % (PQ_BATCH << 1) >= PQ_BATCH)
+			{
+				clusterA = codesA[byteIdx] & 0x0F;
+				clusterB = codesB[byteIdx] & 0x0F;
+			}
+			else
+			{
+				clusterA = (codesA[byteIdx] >> 4) & 0x0F;
+				clusterB = (codesB[byteIdx] >> 4) & 0x0F;
+			}
 		}
 		else
 		{
-			clusterA = PQ_GET_LOW_NIBBLE(codesA[i / 2]);
-			clusterB = PQ_GET_LOW_NIBBLE(codesB[i / 2]);
+			/* Standard sequential format */
+			if (i % 2 == 0)
+			{
+				clusterA = PQ_GET_HIGH_NIBBLE(codesA[i / 2]);
+				clusterB = PQ_GET_HIGH_NIBBLE(codesB[i / 2]);
+			}
+			else
+			{
+				clusterA = PQ_GET_LOW_NIBBLE(codesA[i / 2]);
+				clusterB = PQ_GET_LOW_NIBBLE(codesB[i / 2]);
+			}
 		}
 		
 		/* Lookup precomputed distance */

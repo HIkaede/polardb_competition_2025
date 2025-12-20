@@ -25,7 +25,16 @@
 #define PQ_KMEANS_ITERATIONS		12		/* K-means iteration count */
 #define PQ_SAMPLE_NUM				100000	/* Sample size for k-means */
 
+/* PQ SIMD Batch Size - controls index reordering for shuffle instructions */
+#ifdef __AVX2__
+#define PQ_BATCH					2		/* AVX2: process 2 subvectors per shuffle */
+#else
+#define PQ_BATCH					1		/* Scalar: no reordering */
+#endif
 
+/* PQ Encoding Format Versions */
+#define PQ_ENCODING_STANDARD		1		/* Standard sequential 4-bit packing */
+#define PQ_ENCODING_SHUFFLE			2		/* Shuffle-optimized batch reordered packing */
 
 /* 
  * PQ Codebook structure
@@ -79,18 +88,32 @@ typedef struct PQDistTable
 /*
  * PQ Encoded Vector structure
  * Each byte stores 2 cluster indices (4-bit each) when clusterNum=16
+ * 
+ * Note: The 'unused' field is repurposed to store encoding format:
+ * - subvectorNum (legacy): For backward compatibility detection
+ * - PQ_ENCODING_STANDARD (1): Standard sequential 4-bit packing
+ * - PQ_ENCODING_SHUFFLE (2): Shuffle-optimized batch reordered packing
  */
 typedef struct VectorPQ
 {
 	int32		vl_len_;		/* varlena header */
 	int16		dim;			/* original dimension */
-	int16		subvectorNum;	/* number of subvectors */
+	int16		unused;			/* encoding format or subvectorNum (for compatibility) */
 	uint8		codes[FLEXIBLE_ARRAY_MEMBER];  /* cluster indices */
 }			VectorPQ;
+
+/* For backward compatibility: access subvectorNum through unused field */
+#define PQ_GET_SUBVECTOR_NUM(pq)	((pq)->unused)
+#define PQ_SET_ENCODING(pq, enc)	((pq)->unused = (enc))
+#define PQ_GET_ENCODING(pq)			((pq)->unused)
 
 /* Size calculation: for 16 clusters, 2 indices per byte */
 #define VECTOR_PQ_SIZE(subvec_num) \
 	(offsetof(VectorPQ, codes) + ((subvec_num) + 1) / 2)
+
+/* Helper macro for shuffle encoding index reordering */
+#define PQ_SHUFFLE_INDEX(i, batch) \
+	(((i) / ((batch) << 1) * (batch)) + (i) % (batch))
 
 /* Extract cluster indices from packed bytes */
 #define PQ_GET_HIGH_NIBBLE(x) (((x) >> 4) & 0x0F)

@@ -67,9 +67,9 @@ HnswPQRerank(IndexScanDesc scan, List *candidates, Datum queryValue)
 			HnswElementTuple etup = (HnswElementTuple) PageGetItem(page, 
 												PageGetItemId(page, element->offno));
 			
-			/* Check if stored as PQ */
+			/* Check if stored as PQ (encoding field in unused position) */
 			Vector *storedVec = (Vector *) &etup->data;
-			if (storedVec->unused == so->support.pqCodebook->subvectorNum)  /* PQ encoded */
+			if (storedVec->unused == PQ_ENCODING_STANDARD || storedVec->unused == PQ_ENCODING_SHUFFLE)
 			{
 				VectorPQ *pqVec = (VectorPQ *) storedVec;
 				/* Recompute using centroid reconstruction */
