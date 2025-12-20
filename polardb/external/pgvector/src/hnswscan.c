@@ -69,7 +69,7 @@ HnswPQRerank(IndexScanDesc scan, List *candidates, Datum queryValue)
 			
 			/* Check if stored as PQ */
 			Vector *storedVec = (Vector *) &etup->data;
-			if (storedVec->unused == 2)  /* PQ encoded */
+			if (storedVec->unused == so->support.pqCodebook->subvectorNum)  /* PQ encoded */
 			{
 				VectorPQ *pqVec = (VectorPQ *) storedVec;
 				/* Recompute using centroid reconstruction */

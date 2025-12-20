@@ -633,7 +633,7 @@ HnswGetDistance(Datum a, Datum b, HnswSupport * support, PQDistTable *pq_dist)
 		Vector *vecB = (Vector *) DatumGetPointer(b);
 		
 		/* Check if b is PQ encoded (using unused field as marker) */
-		if (vecB->unused == 2)
+		if (vecB->unused == support->pqCodebook->subvectorNum)
 		{
 			VectorPQ *pqB = (VectorPQ *) vecB;
 			
