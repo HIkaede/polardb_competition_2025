@@ -186,24 +186,49 @@ HnswInitSupport(HnswSupport * support, Relation index)
 
 	typeInfo = HnswGetTypeInfo(index);
 
-	/* Check for Vector type SQ8 support */
-	support->is_sq8 = (typeInfo->normalize == l2_normalize) &&
-					  (support->procinfo->fn_addr == l2_distance ||
-					   support->procinfo->fn_addr == vector_l2_squared_distance ||
-					   support->procinfo->fn_addr == inner_product ||
-					   support->procinfo->fn_addr == vector_negative_inner_product ||
-					   support->procinfo->fn_addr == cosine_distance);
-	support->is_halfvec = false;
-
-	/* Check for HalfVector type SQ8 support */
-	if (!support->is_sq8 && typeInfo->normalize == halfvec_l2_normalize)
+	/* Read quantization options from index reloptions */
+	if (index->rd_options)
 	{
-		support->is_sq8 = (support->procinfo->fn_addr == halfvec_l2_distance ||
+		HnswOptions *opts = (HnswOptions *) index->rd_options;
+		support->quantMode = (HnswQuantMode) opts->quantization;
+		support->pq_rerank = (opts->pq_rerank != 0);
+	}
+	else
+	{
+		/* Default values when no options specified */
+		support->quantMode = HNSW_QUANT_NONE;
+		support->pq_rerank = false;
+	}
+
+	/* Enable PQ only when explicitly requested */
+	support->is_pq = (support->quantMode == HNSW_QUANT_PQ);
+	support->pqCodebook = NULL;
+
+	/* Track whether the indexed type is HalfVector for quantized paths */
+	support->is_halfvec = (typeInfo->normalize == halfvec_l2_normalize);
+
+	/* Enable SQ8 only when requested and supported by the operator */
+	support->is_sq8 = false;
+	if (support->quantMode == HNSW_QUANT_SQ8)
+	{
+		/* Vector type */
+		if (typeInfo->normalize == l2_normalize)
+		{
+			support->is_sq8 = (support->procinfo->fn_addr == l2_distance ||
+						   support->procinfo->fn_addr == vector_l2_squared_distance ||
+						   support->procinfo->fn_addr == inner_product ||
+						   support->procinfo->fn_addr == vector_negative_inner_product ||
+						   support->procinfo->fn_addr == cosine_distance);
+		}
+		/* HalfVector type */
+		else if (support->is_halfvec)
+		{
+			support->is_sq8 = (support->procinfo->fn_addr == halfvec_l2_distance ||
 						   support->procinfo->fn_addr == halfvec_l2_squared_distance ||
 						   support->procinfo->fn_addr == halfvec_inner_product ||
 						   support->procinfo->fn_addr == halfvec_negative_inner_product ||
 						   support->procinfo->fn_addr == halfvec_cosine_distance);
-		support->is_halfvec = support->is_sq8;
+		}
 	}
 
 	/* Determine distance type for Vector */
@@ -228,23 +253,6 @@ HnswInitSupport(HnswSupport * support, Relation index)
 		support->distType = HNSW_DIST_COSINE;
 	else
 		support->distType = HNSW_DIST_OTHER;
-
-	/* Read quantization options from index reloptions */
-	if (index->rd_options)
-	{
-		HnswOptions *opts = (HnswOptions *) index->rd_options;
-		support->quantMode = (HnswQuantMode) opts->quantization;
-		support->pq_rerank = (opts->pq_rerank != 0);
-	}
-	else
-	{
-		/* Default values when no options specified */
-		support->quantMode = HNSW_QUANT_NONE;
-		support->pq_rerank = false;
-	}
-	
-	support->is_pq = (support->quantMode == HNSW_QUANT_PQ);
-	support->pqCodebook = NULL;
 }
 
 /*
