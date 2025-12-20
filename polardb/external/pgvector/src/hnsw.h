@@ -186,12 +186,19 @@ typedef struct HnswSearchCandidate
 }			HnswSearchCandidate;
 
 /* HNSW index options */
+typedef enum HnswQuantize
+{
+	HNSW_QUANTIZE_NONE,
+	HNSW_QUANTIZE_SQ8
+}			HnswQuantize;
+
 typedef struct HnswOptions
 {
 	int32		vl_len_;		/* varlena header (do not touch directly!) */
 	int			m;				/* number of connections */
 	int			efConstruction; /* size of dynamic candidate list */
 	int			patience;		/* patience limit for adaptive early stopping */
+	int			quantize;		/* quantization type */
 }			HnswOptions;
 
 typedef struct HnswGraph
@@ -393,6 +400,7 @@ typedef struct HnswScanOpaqueData
 	pairingheap *discarded;
 	HnswQuery	q;
 	VectorSQ8  *q_sq8;		/* Cached quantized query vector for SQ8 indexes */
+	Datum		q_original; /* Original query vector for re-ranking */
 	int			m;
 	int64		tuples;
 	double		previousDistance;

@@ -1,12 +1,15 @@
 #include "postgres.h"
 
 #include "access/relscan.h"
+#include "access/tableam.h"
 #include "hnsw.h"
 #include "pgstat.h"
 #include "storage/bufmgr.h"
 #include "storage/lmgr.h"
 #include "utils/float.h"
 #include "utils/memutils.h"
+
+static void ReorderCandidates(IndexScanDesc scan, List *candidates);
 
 /*
  * Algorithm 5 from paper
@@ -24,6 +27,7 @@ GetScanItems(IndexScanDesc scan, Datum value)
 	char	   *base = NULL;
 	HnswQuery  *q = &so->q;
 	int			patience = HnswGetPatience(index);
+	int			ef_search = hnsw_ef_search;
 
 	/* Get m and entry point */
 	HnswGetMetaPageInfo(index, &m, &entryPoint);
@@ -42,7 +46,33 @@ GetScanItems(IndexScanDesc scan, Datum value)
 		ep = w;
 	}
 
-	return HnswSearchLayer(base, q, ep, hnsw_ef_search, 0, index, support, m, false, NULL, &so->v, hnsw_iterative_scan != HNSW_ITERATIVE_SCAN_OFF ? &so->discarded : NULL, true, &so->tuples, patience);
+	if (so->support.is_sq8)
+		ef_search *= 2;
+
+	w = HnswSearchLayer(base, q, ep, ef_search, 0, index, support, m, false, NULL, &so->v, hnsw_iterative_scan != HNSW_ITERATIVE_SCAN_OFF ? &so->discarded : NULL, true, &so->tuples, patience);
+
+	if (so->support.is_sq8)
+	{
+		List	   *new_w = NIL;
+		ListCell   *lc;
+		int			count = 0;
+
+		ReorderCandidates(scan, w);
+
+		foreach(lc, w)
+		{
+			if (count >= hnsw_ef_search)
+				break;
+
+			new_w = lcons(lfirst(lc), new_w);
+			count++;
+		}
+
+		list_free(w);
+		w = new_w;
+	}
+
+	return w;
 }
 
 /*
@@ -75,6 +105,89 @@ ResumeScanItems(IndexScanDesc scan)
 	}
 
 	return HnswSearchLayer(base, &so->q, ep, batch_size, 0, index, &so->support, so->m, false, NULL, &so->v, &so->discarded, false, &so->tuples, patience);
+}
+
+static int
+CompareCandidates(const void *a, const void *b)
+{
+	HnswSearchCandidate *ca = *(HnswSearchCandidate **) a;
+	HnswSearchCandidate *cb = *(HnswSearchCandidate **) b;
+
+	if (ca->distance < cb->distance)
+		return -1;
+	if (ca->distance > cb->distance)
+		return 1;
+	return 0;
+}
+
+static void
+ReorderCandidates(IndexScanDesc scan, List *candidates)
+{
+	HnswScanOpaque so = (HnswScanOpaque) scan->opaque;
+	ListCell   *lc;
+	Relation	heapRel = scan->heapRelation;
+	TupleTableSlot *slot = table_slot_create(heapRel, NULL);
+	int			attrNum = scan->indexRelation->rd_index->indkey.values[0];
+	FmgrInfo   *procinfo = so->support.procinfo;
+	Oid			collation = so->support.collation;
+
+	foreach(lc, candidates)
+	{
+		HnswSearchCandidate *sc = (HnswSearchCandidate *) lfirst(lc);
+		HnswElement element = HnswPtrAccess((char *) NULL, sc->element);
+		bool		found = false;
+
+		for (int i = 0; i < element->heaptidsLength; i++)
+		{
+			ItemPointer tid = &element->heaptids[i];
+
+			if (table_tuple_fetch_row_version(heapRel, tid, SnapshotAny, slot))
+			{
+				Datum		datum;
+				bool		isnull;
+
+				datum = slot_getattr(slot, attrNum, &isnull);
+				if (!isnull)
+				{
+					sc->distance = DatumGetFloat8(FunctionCall2Coll(procinfo, collation, so->q_original, datum));
+					found = true;
+				}
+			}
+
+			if (found)
+				break;
+		}
+
+		if (!found)
+			sc->distance = get_float8_infinity();
+	}
+
+	ExecDropSingleTupleTableSlot(slot);
+
+	{
+		int			len = list_length(candidates);
+
+		if (len > 1)
+		{
+			HnswSearchCandidate **arr = palloc(sizeof(HnswSearchCandidate *) * len);
+			int			i = 0;
+
+			foreach(lc, candidates)
+			{
+				arr[i++] = (HnswSearchCandidate *) lfirst(lc);
+			}
+
+			qsort(arr, len, sizeof(HnswSearchCandidate *), CompareCandidates);
+
+			i = 0;
+			foreach(lc, candidates)
+			{
+				lfirst(lc) = arr[i++];
+			}
+
+			pfree(arr);
+		}
+	}
 }
 
 /*
@@ -212,6 +325,9 @@ hnswgettuple(IndexScanDesc scan, ScanDirection dir)
 
 		/* Get scan value */
 		value = GetScanValue(scan);
+
+		if (so->support.is_sq8)
+			so->q_original = scan->orderByData->sk_argument;
 
 		/* Precompute quantized query vector for SQ8 indexes */
 		if (so->support.is_sq8 && PointerIsValid(DatumGetPointer(value)))

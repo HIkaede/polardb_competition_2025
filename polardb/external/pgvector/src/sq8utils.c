@@ -17,13 +17,37 @@ QuantizeVector(Vector * v, VectorSQ8 * out)
 {
 	int			dim = v->dim;
 	float	   *x = v->x;
-	float		min = x[0];
-	float		max = x[0];
+	float		min;
+	float		max;
 	float		diff;
 	float		scale;
 	int			i;
 	int64_t		sum_q_u8 = 0;
 	int64_t		sum_q_sq = 0;
+
+	/* L2 Normalization */
+	float		norm = 0.0f;
+	float	   *normalized_x = (float *) palloc(dim * sizeof(float));
+
+	for (i = 0; i < dim; i++)
+		norm += x[i] * x[i];
+	norm = sqrtf(norm);
+
+	if (norm > 0)
+	{
+		float		inv_norm = 1.0f / norm;
+
+		for (i = 0; i < dim; i++)
+			normalized_x[i] = x[i] * inv_norm;
+	}
+	else
+	{
+		memset(normalized_x, 0, dim * sizeof(float));
+	}
+	x = normalized_x;
+
+	min = x[0];
+	max = x[0];
 
 	/* Find min and max */
 	for (i = 1; i < dim; i++)
@@ -72,6 +96,8 @@ QuantizeVector(Vector * v, VectorSQ8 * out)
 	out->term_a = (float) dim * min * min +
 		scale * scale * (float) sum_q_sq +
 		2.0f * min * scale * (float) sum_q_u8;
+
+	pfree(normalized_x);
 }
 
 
@@ -101,6 +127,27 @@ QuantizeVectorDB(Vector * v, VectorSQ8_DB * out)
 	if (dim <= 0 || physical_dim > MAX_PHYSICAL_DIM)
 		elog(ERROR, "QuantizeVectorDB: invalid dimension %d (physical would be %d, max %d)",
 			 dim, physical_dim, MAX_PHYSICAL_DIM);
+
+	/* L2 Normalization */
+	float		norm = 0.0f;
+	float	   *normalized_x = (float *) palloc(dim * sizeof(float));
+
+	for (i = 0; i < dim; i++)
+		norm += x[i] * x[i];
+	norm = sqrtf(norm);
+
+	if (norm > 0)
+	{
+		float		inv_norm = 1.0f / norm;
+
+		for (i = 0; i < dim; i++)
+			normalized_x[i] = x[i] * inv_norm;
+	}
+	else
+	{
+		memset(normalized_x, 0, dim * sizeof(float));
+	}
+	x = normalized_x;
 
 	/* Find min and max */
 	min_val = max_val = x[0];
@@ -167,6 +214,8 @@ QuantizeVectorDB(Vector * v, VectorSQ8_DB * out)
 	SET_VARSIZE(out, VECTOR_SQ8_DB_SIZE(dim));
 	out->dim = dim;
 	out->unused = 0;
+
+	pfree(normalized_x);
 }
 
 /*
@@ -194,6 +243,27 @@ PrepareQueryVector(Vector * v, VectorSQ8_Query * out)
 	if (dim <= 0 || physical_dim > MAX_PHYSICAL_DIM)
 		elog(ERROR, "PrepareQueryVector: invalid dimension %d (physical would be %d, max %d)",
 			 dim, physical_dim, MAX_PHYSICAL_DIM);
+
+	/* L2 Normalization */
+	float		norm = 0.0f;
+	float	   *normalized_x = (float *) palloc(dim * sizeof(float));
+
+	for (i = 0; i < dim; i++)
+		norm += x[i] * x[i];
+	norm = sqrtf(norm);
+
+	if (norm > 0)
+	{
+		float		inv_norm = 1.0f / norm;
+
+		for (i = 0; i < dim; i++)
+			normalized_x[i] = x[i] * inv_norm;
+	}
+	else
+	{
+		memset(normalized_x, 0, dim * sizeof(float));
+	}
+	x = normalized_x;
 
 	/* Find min and max */
 	min_val = max_val = x[0];
@@ -258,6 +328,8 @@ PrepareQueryVector(Vector * v, VectorSQ8_Query * out)
 
 	/* Precompute offset correction for VNNI: 128 * sum(q_B) */
 	out->offset_correction = 128 * out->sum_q_u8;
+
+	pfree(normalized_x);
 }
 
 /*
@@ -318,8 +390,8 @@ L2SquaredDistanceVNNI(const VectorSQ8_DB * db, const VectorSQ8_Query * query)
 	/* Compute real dot product in float */
 	real_dot = mixed + db->scale * query->scale * (float) true_int_dot;
 
-	/* Final distance: D^2 = term_a + term_b - 2 * (A·B) */
-	dist_sq = db->term_a + query->term_b - 2.0f * real_dot;
+	/* Final distance: D^2 = 2 - 2 * (A·B) */
+	dist_sq = 2.0f - 2.0f * real_dot;
 
 	/* Ensure non-negative (handle numerical errors) */
 	return (dist_sq > 0.0f) ? dist_sq : 0.0f;
@@ -394,8 +466,8 @@ L2SquaredDistanceSQ8(VectorSQ8 * a, VectorSQ8 * b)
 
 		dot = mixed + a->scale * b->scale * (float) sum_qa_qb;
 
-		/* D^2 = term_a + term_b - 2 * dot */
-		dist_sq = a->term_a + b->term_a - 2.0f * dot;
+		/* D^2 = 2 - 2 * dot */
+		dist_sq = 2.0f - 2.0f * dot;
 
 		return (dist_sq > 0.0f) ? dist_sq : 0.0f;
 	}
@@ -411,20 +483,37 @@ L2SquaredDistanceSQ8(VectorSQ8 * a, VectorSQ8 * b)
 float
 L2SquaredDistanceSQ8ToVector(VectorSQ8 * a, Vector * b)
 {
-	float		sum = 0.0;
 	int			dim = a->dim;
 	int			i;
+	float		norm_b = 0.0f;
+	float		sum_b = 0.0f;
+	float		sum_qa_b = 0.0f;
+	float		dot_ab;
 
-	/* Use precomputed scale from VectorSQ8 */
+	/* Compute norm, sum(b), and sum(q * b) in one pass */
 	for (i = 0; i < dim; i++)
 	{
-		float		val_a = a->min + (float) a->data[i] * a->scale;
-		float		diff = val_a - b->x[i];
+		float		val_b = b->x[i];
 
-		sum += diff * diff;
+		norm_b += val_b * val_b;
+		sum_b += val_b;
+		sum_qa_b += (float) a->data[i] * val_b;
 	}
+	norm_b = sqrtf(norm_b);
 
-	return sum;
+	if (norm_b == 0.0f)
+		return 1.0f;
+
+	/* Normalize sums implicitly */
+	float		inv_norm = 1.0f / norm_b;
+
+	sum_b *= inv_norm;
+	sum_qa_b *= inv_norm;
+
+	/* Optimized dot product: A·B = min * sum(B_norm) + scale * sum(q * B_norm) */
+	dot_ab = a->min * sum_b + a->scale * sum_qa_b;
+
+	return 2.0f - 2.0f * dot_ab;
 }
 
 /*
@@ -456,17 +545,20 @@ InnerProductSQ8(VectorSQ8 * a, VectorSQ8 * b)
 float
 InnerProductSQ8ToVector(VectorSQ8 * a, Vector * b)
 {
-	float		sum = 0.0;
+	float		sum_b = 0.0f;
+	float		sum_qa_b = 0.0f;
 	int			i;
 
-	/* Use precomputed scale from VectorSQ8 */
+	/* Optimized dot product: A·B = min * sum(B) + scale * sum(q * B) */
 	for (i = 0; i < a->dim; i++)
 	{
-		float		val_a = a->min + (float) a->data[i] * a->scale;
-		sum += val_a * b->x[i];
+		float		val_b = b->x[i];
+
+		sum_b += val_b;
+		sum_qa_b += (float) a->data[i] * val_b;
 	}
 
-	return sum;
+	return a->min * sum_b + a->scale * sum_qa_b;
 }
 
 /*
@@ -513,23 +605,28 @@ CosineDistanceSQ8(VectorSQ8 * a, VectorSQ8 * b)
 float
 CosineDistanceSQ8ToVector(VectorSQ8 * a, Vector * b)
 {
-	float		dot = 0.0;
-	float		norm_b = 0.0;
+	float		norm_b_sq = 0.0f;
+	float		sum_b = 0.0f;
+	float		sum_qa_b = 0.0f;
 	int			i;
+	float		dot;
 	float		similarity;
 
-	/* Use precomputed scale from VectorSQ8 */
+	/* Compute ||B||^2, sum(b), and sum(q_a * b) in one pass */
 	for (i = 0; i < a->dim; i++)
 	{
-		float		val_a = a->min + (float) a->data[i] * a->scale;
 		float		val_b = b->x[i];
 
-		dot += val_a * val_b;
-		norm_b += val_b * val_b;
+		norm_b_sq += val_b * val_b;
+		sum_b += val_b;
+		sum_qa_b += (float) a->data[i] * val_b;
 	}
 
-	/* Use precomputed norm_a (term_a) */
-	similarity = dot / (sqrtf(a->term_a) * sqrtf(norm_b));
+	/* Compute dot product */
+	dot = a->min * sum_b + a->scale * sum_qa_b;
+
+	/* Use precomputed norm_a (term_a) which is 1.0 due to normalization */
+	similarity = dot / (sqrtf(a->term_a) * sqrtf(norm_b_sq));
 
 	/* Keep in range */
 	if (similarity > 1)
@@ -556,13 +653,38 @@ QuantizeHalfVector(HalfVector * v, VectorSQ8 * out)
 	int64_t		sum_q_u8 = 0;
 	int64_t		sum_q_sq = 0;
 
+	/* L2 Normalization */
+	float		norm = 0.0f;
+	float	   *normalized_x = (float *) palloc(dim * sizeof(float));
+
+	for (i = 0; i < dim; i++)
+	{
+		float		val = HalfToFloat4(v->x[i]);
+
+		norm += val * val;
+	}
+	norm = sqrtf(norm);
+
+	if (norm > 0)
+	{
+		float		inv_norm = 1.0f / norm;
+
+		for (i = 0; i < dim; i++)
+			normalized_x[i] = HalfToFloat4(v->x[i]) * inv_norm;
+	}
+	else
+	{
+		memset(normalized_x, 0, dim * sizeof(float));
+	}
+
 	/* Convert first element to float and initialize min/max */
-	min = max = HalfToFloat4(v->x[0]);
+	min = max = normalized_x[0];
 
 	/* Find min and max */
 	for (i = 1; i < dim; i++)
 	{
-		float val = HalfToFloat4(v->x[i]);
+		float		val = normalized_x[i];
+
 		min = Min(min, val);
 		max = Max(max, val);
 	}
@@ -592,7 +714,7 @@ QuantizeHalfVector(HalfVector * v, VectorSQ8 * out)
 
 		for (i = 0; i < dim; i++)
 		{
-			float val = HalfToFloat4(v->x[i]);
+			float		val = normalized_x[i];
 			uint8		q_u8 = (uint8) ((val - min) * inv_diff * 255.0f);
 
 			out->data[i] = q_u8;
@@ -608,6 +730,8 @@ QuantizeHalfVector(HalfVector * v, VectorSQ8 * out)
 	out->term_a = (float) dim * min * min +
 		scale * scale * (float) sum_q_sq +
 		2.0f * min * scale * (float) sum_q_u8;
+
+	pfree(normalized_x);
 }
 
 /*
@@ -627,6 +751,7 @@ L2SquaredDistanceSQ8ToHalfVector(VectorSQ8 * a, HalfVector * b)
 	int			dim = a->dim;
 	int			physical_dim = PHYSICAL_DIM_FOR(dim);
 	int			i;
+	float		norm_b = 0.0f;
 
 	/* VNNI path: quantize HalfVector and use optimized VNNI distance */
 	if (dim >= MIN_DIM_FOR_VNNI && physical_dim <= MAX_PHYSICAL_DIM)
@@ -638,19 +763,33 @@ L2SquaredDistanceSQ8ToHalfVector(VectorSQ8 * a, HalfVector * b)
 		int64_t		sum_q_b_sq = 0;
 		uint8_t		q_data[MAX_PHYSICAL_DIM];
 
-		/* Find min and max of HalfVector */
+		/* Find min, max, and norm of HalfVector */
 		min_b = max_b = HalfToFloat4(b->x[0]);
+		norm_b = min_b * min_b;
+
 		for (i = 1; i < dim; i++)
 		{
-			float val = HalfToFloat4(b->x[i]);
-			if (val < min_b) min_b = val;
-			if (val > max_b) max_b = val;
+			float		val = HalfToFloat4(b->x[i]);
+
+			norm_b += val * val;
+			if (val < min_b)
+				min_b = val;
+			if (val > max_b)
+				max_b = val;
 		}
+		norm_b = sqrtf(norm_b);
+
+		if (norm_b == 0.0f)
+			return 1.0f;
+
+		float		inv_norm = 1.0f / norm_b;
+		float		min_norm = min_b * inv_norm;
 
 		diff_b = max_b - min_b;
-		scale_b = (diff_b == 0.0f) ? 0.0f : (diff_b / 255.0f);
+		/* scale_norm = (diff/norm) / 255 */
+		scale_b = (diff_b == 0.0f) ? 0.0f : (diff_b * inv_norm / 255.0f);
 
-		/* Quantize HalfVector to uint8 */
+		/* Quantize HalfVector to uint8 using original values */
 		if (diff_b == 0.0f)
 		{
 			for (i = 0; i < dim; i++)
@@ -662,14 +801,18 @@ L2SquaredDistanceSQ8ToHalfVector(VectorSQ8 * a, HalfVector * b)
 		}
 		else
 		{
-			float inv_diff = 255.0f / diff_b;
+			float		inv_diff = 255.0f / diff_b;
+
 			for (i = 0; i < dim; i++)
 			{
-				float val = HalfToFloat4(b->x[i]);
-				int q = (int)((val - min_b) * inv_diff + 0.5f);
-				if (q < 0) q = 0;
-				else if (q > 255) q = 255;
-				q_data[i] = (uint8_t)q;
+				float		val = HalfToFloat4(b->x[i]);
+				int			q = (int) ((val - min_b) * inv_diff + 0.5f);
+
+				if (q < 0)
+					q = 0;
+				else if (q > 255)
+					q = 255;
+				q_data[i] = (uint8_t) q;
 				sum_q_b += q;
 				sum_q_b_sq += q * q;
 			}
@@ -680,7 +823,7 @@ L2SquaredDistanceSQ8ToHalfVector(VectorSQ8 * a, HalfVector * b)
 
 		/* Prepare database vector (SQ8 a) */
 		for (i = 0; i < dim; i++)
-			db_vec.data[i] = (int8_t)(a->data[i] ^ 0x80);
+			db_vec.data[i] = (int8_t) (a->data[i] ^ 0x80);
 		memset(&db_vec.data[dim], 0, physical_dim - dim);
 
 		db_vec.dim = dim;
@@ -691,13 +834,11 @@ L2SquaredDistanceSQ8ToHalfVector(VectorSQ8 * a, HalfVector * b)
 
 		/* Prepare query vector (quantized HalfVector b) */
 		query_vec.dim = dim;
-		query_vec.min_val = min_b;
+		query_vec.min_val = min_norm;
 		query_vec.scale = scale_b;
-		query_vec.sum_q_u8 = (int32_t)sum_q_b;
-		query_vec.term_b = (float)dim * min_b * min_b +
-			scale_b * scale_b * (float)sum_q_b_sq +
-			2.0f * min_b * scale_b * (float)sum_q_b;
-		query_vec.offset_correction = 128 * (int32_t)sum_q_b;
+		query_vec.sum_q_u8 = (int32_t) sum_q_b;
+		query_vec.term_b = 1.0f; /* Normalized */
+		query_vec.offset_correction = 128 * (int32_t) sum_q_b;
 		query_vec.data = q_data;
 
 		return L2SquaredDistanceVNNI(&db_vec, &query_vec);
@@ -705,20 +846,28 @@ L2SquaredDistanceSQ8ToHalfVector(VectorSQ8 * a, HalfVector * b)
 
 	/* Scalar fallback using expanded formula: D^2 = ||A||^2 + ||B||^2 - 2(A·B) */
 	{
-		float		norm_b_sq = 0.0f;
 		float		sum_b = 0.0f;
 		float		sum_qa_b = 0.0f;
 		float		dot_ab;
-		float		dist_sq;
 
-		/* Compute ||B||^2, sum(b), and sum(q_a * b) in one pass */
+		/* Compute norm, sum(b), and sum(q_a * b) in one pass */
 		for (i = 0; i < dim; i++)
 		{
-			float val_b = HalfToFloat4(b->x[i]);
-			norm_b_sq += val_b * val_b;
+			float		val_b = HalfToFloat4(b->x[i]);
+
+			norm_b += val_b * val_b;
 			sum_b += val_b;
-			sum_qa_b += (float)a->data[i] * val_b;
+			sum_qa_b += (float) a->data[i] * val_b;
 		}
+		norm_b = sqrtf(norm_b);
+
+		if (norm_b == 0.0f)
+			return 1.0f;
+
+		float		inv_norm = 1.0f / norm_b;
+
+		sum_b *= inv_norm;
+		sum_qa_b *= inv_norm;
 
 		/*
 		 * Compute A·B using the formula:
@@ -728,10 +877,8 @@ L2SquaredDistanceSQ8ToHalfVector(VectorSQ8 * a, HalfVector * b)
 		 */
 		dot_ab = a->min * sum_b + a->scale * sum_qa_b;
 
-		/* D^2 = ||A||^2 + ||B||^2 - 2(A·B) */
-		dist_sq = a->term_a + norm_b_sq - 2.0f * dot_ab;
-
-		return (dist_sq > 0.0f) ? dist_sq : 0.0f;
+		/* D^2 = 2 - 2 * (A·B) */
+		return 2.0f - 2.0f * dot_ab;
 	}
 }
 

@@ -179,6 +179,11 @@ void
 HnswInitSupport(HnswSupport * support, Relation index)
 {
 	const HnswTypeInfo *typeInfo;
+	HnswOptions *opts = (HnswOptions *) index->rd_options;
+	int			quantize = HNSW_QUANTIZE_NONE;
+
+	if (opts != NULL)
+		quantize = opts->quantize;
 
 	support->procinfo = index_getprocinfo(index, 1, HNSW_DISTANCE_PROC);
 	support->collation = index->rd_indcollation[0];
@@ -204,6 +209,13 @@ HnswInitSupport(HnswSupport * support, Relation index)
 						   support->procinfo->fn_addr == halfvec_negative_inner_product ||
 						   support->procinfo->fn_addr == halfvec_cosine_distance);
 		support->is_halfvec = support->is_sq8;
+	}
+
+	/* Only enable SQ8 if requested */
+	if (support->is_sq8 && quantize != HNSW_QUANTIZE_SQ8)
+	{
+		support->is_sq8 = false;
+		support->is_halfvec = false;
 	}
 
 	/* Determine distance type for Vector */

@@ -25,6 +25,12 @@ static const struct config_enum_entry hnsw_iterative_scan_options[] = {
 	{NULL, 0, false}
 };
 
+static relopt_enum_elt_def hnsw_quantize_options[] = {
+	{"none", HNSW_QUANTIZE_NONE},
+	{"sq8", HNSW_QUANTIZE_SQ8},
+	{NULL, 0}
+};
+
 int			hnsw_ef_search;
 int			hnsw_iterative_scan;
 int			hnsw_max_scan_tuples;
@@ -84,6 +90,10 @@ HnswInit(void)
 					  HNSW_DEFAULT_EF_CONSTRUCTION, HNSW_MIN_EF_CONSTRUCTION, HNSW_MAX_EF_CONSTRUCTION, AccessExclusiveLock);
 	add_int_reloption(hnsw_relopt_kind, "patience", "Patience limit for adaptive early stopping in search",
 					  HNSW_DEFAULT_PATIENCE, HNSW_MIN_PATIENCE, HNSW_MAX_PATIENCE, AccessExclusiveLock);
+	add_enum_reloption(hnsw_relopt_kind, "quantize", "Quantization type",
+					   hnsw_quantize_options, HNSW_QUANTIZE_NONE,
+					   "Valid values are \"none\" and \"sq8\".",
+					   AccessExclusiveLock);
 
 	DefineCustomIntVariable("hnsw.ef_search", "Sets the size of the dynamic candidate list for search",
 							"Valid range is 1..1000.", &hnsw_ef_search,
@@ -237,6 +247,7 @@ hnswoptions(Datum reloptions, bool validate)
 		{"m", RELOPT_TYPE_INT, offsetof(HnswOptions, m)},
 		{"ef_construction", RELOPT_TYPE_INT, offsetof(HnswOptions, efConstruction)},
 		{"patience", RELOPT_TYPE_INT, offsetof(HnswOptions, patience)},
+		{"quantize", RELOPT_TYPE_ENUM, offsetof(HnswOptions, quantize)},
 	};
 
 	return (bytea *) build_reloptions(reloptions, validate,
