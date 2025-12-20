@@ -714,7 +714,26 @@ HnswInsertTupleOnDisk(Relation index, HnswSupport * support, Datum value, ItemPo
 	/* Create an element */
 	element = HnswInitElement(base, heaptid, m, HnswGetMl(m), HnswGetMaxLevel(m), NULL);
 
-	if (support->is_sq8)
+	/* PQ encoding for new tuples after index build */
+	if (support->is_pq)
+	{
+		VectorPQ   *pqVec;
+
+		/* Load codebook stored during build */
+		if (support->pqCodebook == NULL)
+			support->pqCodebook = PQLoadCodebook(index);
+
+		if (support->pqCodebook == NULL)
+			elog(ERROR, "missing PQ codebook for hnsw index");
+
+		if (support->is_halfvec)
+			pqVec = PQEncodeHalfVector(DatumGetHalfVector(value), support->pqCodebook);
+		else
+			pqVec = PQEncodeVector(DatumGetVector(value), support->pqCodebook);
+
+		HnswPtrStore(base, element->value, (char *) pqVec);
+	}
+	else if (support->is_sq8)
 	{
 		if (support->is_halfvec)
 		{
