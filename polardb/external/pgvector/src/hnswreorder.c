@@ -775,14 +775,18 @@ bool
 HnswGorderReorder(HnswBuildState *buildstate)
 {
 	GorderContext *ctx;
-	int			windowSize = hnsw_gorder_window_size;
+	int			windowSize;
 
-	/* Check if reordering is enabled */
-	if (!hnsw_enable_gorder)
+	/* Get window size from index options */
+	windowSize = HnswGetGorderWindowSize(buildstate->index);
+
+	/* Gorder reordering is always enabled (compile-time decision) */
+#ifdef HNSW_DISABLE_GORDER
 	{
-		elog(DEBUG1, "Gorder: Reordering disabled by GUC parameter");
+		elog(DEBUG1, "Gorder: Reordering disabled at compile time");
 		return false;
 	}
+#endif
 
 	/* Safety check: Only reorder if graph is in memory and not yet flushed */
 	if (buildstate->graph->flushed)
@@ -791,7 +795,7 @@ HnswGorderReorder(HnswBuildState *buildstate)
 		return false;
 	}
 
-	elog(DEBUG1, "Gorder: Starting HNSW graph reordering");
+	elog(DEBUG1, "Gorder: Starting HNSW graph reordering with window size %d", windowSize);
 
 	/* Initialize context */
 	ctx = InitGorderContext(buildstate, windowSize);

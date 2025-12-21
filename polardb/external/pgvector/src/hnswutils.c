@@ -14,6 +14,7 @@
 #include "utils/datum.h"
 #include "utils/memdebug.h"
 #include "utils/rel.h"
+#include "hnswreorder.h"
 
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
@@ -144,6 +145,20 @@ HnswGetPatience(Relation index)
 		return opts->patience;
 
 	return HNSW_DEFAULT_PATIENCE;
+}
+
+/*
+ * Get the Gorder window size for graph reordering
+ */
+int
+HnswGetGorderWindowSize(Relation index)
+{
+	HnswOptions *opts = (HnswOptions *) index->rd_options;
+
+	if (opts)
+		return opts->gorderWindowSize;
+
+	return GORDER_DEFAULT_WINDOW_SIZE;
 }
 
 /*

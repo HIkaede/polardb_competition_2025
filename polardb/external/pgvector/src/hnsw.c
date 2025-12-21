@@ -8,6 +8,7 @@
 #include "commands/progress.h"
 #include "commands/vacuum.h"
 #include "hnsw.h"
+#include "hnswreorder.h"
 #include "miscadmin.h"
 #include "utils/float.h"
 #include "utils/guc.h"
@@ -29,8 +30,6 @@ int			hnsw_ef_search;
 int			hnsw_iterative_scan;
 int			hnsw_max_scan_tuples;
 double		hnsw_scan_mem_multiplier;
-int			hnsw_gorder_window_size;
-bool		hnsw_enable_gorder = true;
 int			hnsw_lock_tranche_id;
 static relopt_kind hnsw_relopt_kind;
 
@@ -86,6 +85,8 @@ HnswInit(void)
 					  HNSW_DEFAULT_EF_CONSTRUCTION, HNSW_MIN_EF_CONSTRUCTION, HNSW_MAX_EF_CONSTRUCTION, AccessExclusiveLock);
 	add_int_reloption(hnsw_relopt_kind, "patience", "Patience limit for adaptive early stopping in search",
 					  HNSW_DEFAULT_PATIENCE, HNSW_MIN_PATIENCE, HNSW_MAX_PATIENCE, AccessExclusiveLock);
+	add_int_reloption(hnsw_relopt_kind, "gorder_window_size", "Window size for Gorder graph reordering",
+					  GORDER_DEFAULT_WINDOW_SIZE, 3, 50, AccessExclusiveLock);
 
 	DefineCustomIntVariable("hnsw.ef_search", "Sets the size of the dynamic candidate list for search",
 							"Valid range is 1..1000.", &hnsw_ef_search,
@@ -104,17 +105,6 @@ HnswInit(void)
 	DefineCustomRealVariable("hnsw.scan_mem_multiplier", "Sets the multiple of work_mem to use for iterative scans",
 							 NULL, &hnsw_scan_mem_multiplier,
 							 1, 1, 1000, PGC_USERSET, 0, NULL, NULL, NULL);
-
-	/* Gorder reordering parameters */
-	DefineCustomBoolVariable("hnsw.enable_gorder", "Enables Gorder graph reordering for better cache locality",
-							 "Applies during index build to optimize memory layout.",
-							 &hnsw_enable_gorder,
-							 true, PGC_USERSET, 0, NULL, NULL, NULL);
-
-	DefineCustomIntVariable("hnsw.gorder_window_size", "Sets the sliding window size for Gorder algorithm",
-							"Valid range is 3..20. Typically 5 is optimal.",
-							&hnsw_gorder_window_size,
-							5, 3, 20, PGC_USERSET, 0, NULL, NULL, NULL);
 
 	MarkGUCPrefixReserved("hnsw");
 }
@@ -250,6 +240,7 @@ hnswoptions(Datum reloptions, bool validate)
 		{"m", RELOPT_TYPE_INT, offsetof(HnswOptions, m)},
 		{"ef_construction", RELOPT_TYPE_INT, offsetof(HnswOptions, efConstruction)},
 		{"patience", RELOPT_TYPE_INT, offsetof(HnswOptions, patience)},
+		{"gorder_window_size", RELOPT_TYPE_INT, offsetof(HnswOptions, gorderWindowSize)},
 	};
 
 	return (bytea *) build_reloptions(reloptions, validate,

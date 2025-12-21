@@ -120,8 +120,6 @@ extern int	hnsw_ef_search;
 extern int	hnsw_iterative_scan;
 extern int	hnsw_max_scan_tuples;
 extern double hnsw_scan_mem_multiplier;
-extern int	hnsw_gorder_window_size;
-extern bool	hnsw_enable_gorder;
 extern int	hnsw_lock_tranche_id;
 
 typedef enum HnswIterativeScanMode
@@ -194,6 +192,7 @@ typedef struct HnswOptions
 	int			m;				/* number of connections */
 	int			efConstruction; /* size of dynamic candidate list */
 	int			patience;		/* patience limit for adaptive early stopping */
+	int			gorderWindowSize; /* window size for Gorder reordering */
 }			HnswOptions;
 
 typedef struct HnswGraph
@@ -437,6 +436,7 @@ typedef struct HnswVacuumState
 int			HnswGetM(Relation index);
 int			HnswGetEfConstruction(Relation index);
 int			HnswGetPatience(Relation index);
+int			HnswGetGorderWindowSize(Relation index);
 FmgrInfo   *HnswOptionalProcInfo(Relation index, uint16 procnum);
 void		HnswInitSupport(HnswSupport * support, Relation index);
 Datum		HnswNormValue(const HnswTypeInfo * typeInfo, Oid collation, Datum value);

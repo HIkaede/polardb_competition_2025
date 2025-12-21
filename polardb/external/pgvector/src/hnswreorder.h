@@ -19,8 +19,27 @@
 
 /* Configuration parameters */
 #define GORDER_DEFAULT_WINDOW_SIZE 5
+#define GORDER_WINDOW_SIZE 5             /* Sliding window size for Gorder algorithm */
 #define GORDER_HUB_THRESHOLD_FACTOR 1.0  /* sqrt(N) threshold for hub filtering */
 #define GORDER_MAX_SCORE 1000000  /* Maximum score for Unit Heap buckets */
+
+/*
+ * Bitset - compact bit array for O(1) neighbor membership testing
+ * Each vertex has bitsets for out-neighbors and in-neighbors
+ */
+typedef struct Bitset
+{
+	int		numBits;         /* Total number of bits (vertices) */
+	int		numWords;        /* Number of 64-bit words */
+	uint64	*words;          /* Bit array storage */
+} Bitset;
+
+/* Bitset utility functions */
+Bitset *CreateBitset(int numBits);
+void FreeBitset(Bitset *bitset);
+void BitsetSet(Bitset *bitset, int bitIndex);
+bool BitsetTest(Bitset *bitset, int bitIndex);
+void BitsetClear(Bitset *bitset, int bitIndex);
 
 /*
  * Unit Heap Node - represents a vertex in the priority queue
@@ -59,6 +78,8 @@ typedef struct GorderVertex
 	int outDegree;                   /* Number of out-neighbors */
 	int *inNeighbors;                /* Array of in-neighbor indices */
 	int inDegree;                    /* Number of in-neighbors */
+	Bitset *outNeighborBits;         /* Bitset for O(1) out-neighbor lookup */
+	Bitset *inNeighborBits;          /* Bitset for O(1) in-neighbor lookup */
 	bool visited;                    /* Used during traversal */
 	int newId;                       /* New ID after reordering (-1 if not assigned) */
 } GorderVertex;
