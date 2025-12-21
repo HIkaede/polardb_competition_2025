@@ -378,6 +378,8 @@ L2SquaredDistanceSQ8(VectorSQ8 * a, VectorSQ8 * b)
 	{
 		float	dot;
 		int		i;
+		float   term_a = a->term_a;
+		float   term_b = b->term_a;
 
 		/* Compute dot product using integer arithmetic */
 		long long	sum_qa = a->sum_q_u8;
@@ -394,8 +396,43 @@ L2SquaredDistanceSQ8(VectorSQ8 * a, VectorSQ8 * b)
 
 		dot = mixed + a->scale * b->scale * (float) sum_qa_qb;
 
+		/* Recalculate term_a and term_b if they are 0 (likely uninitialized or corrupted) */
+		/* ||A||^2 = dim * min^2 + scale^2 * sum(q^2) + 2 * min * scale * sum(q) */
+		if (term_a == 0.0f)
+		{
+			long long sum_sq = 0;
+			long long sum_q = 0;
+			for(i=0; i<dim; i++) {
+				int val = (int)a->data[i];
+				sum_sq += val * val;
+				sum_q += val;
+			}
+			
+			/* Only update if we found non-zero data, or if everything is genuinely zero */
+			/* If data is 0, sum_sq and sum_q are 0. term_a becomes dim*min^2 */
+			
+			term_a = (float)dim * a->min * a->min + 
+					 a->scale * a->scale * (float)sum_sq + 
+					 2.0f * a->min * a->scale * (float)sum_q;
+		}
+
+		if (term_b == 0.0f)
+		{
+			long long sum_sq = 0;
+			long long sum_q = 0;
+			for(i=0; i<dim; i++) {
+				int val = (int)b->data[i];
+				sum_sq += val * val;
+				sum_q += val;
+			}
+			
+			term_b = (float)dim * b->min * b->min + 
+					 b->scale * b->scale * (float)sum_sq + 
+					 2.0f * b->min * b->scale * (float)sum_q;
+		}
+
 		/* D^2 = term_a + term_b - 2 * dot */
-		dist_sq = a->term_a + b->term_a - 2.0f * dot;
+		dist_sq = term_a + term_b - 2.0f * dot;
 
 		return (dist_sq > 0.0f) ? dist_sq : 0.0f;
 	}

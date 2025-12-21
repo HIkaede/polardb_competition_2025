@@ -8,6 +8,8 @@
 #include "storage/lmgr.h"
 #include "utils/memutils.h"
 
+#include "sq8utils.h"
+
 /*
  * Find the list that minimizes the distance function
  */
@@ -78,12 +80,16 @@ InsertTuple(Relation index, Datum *values, bool *isnull, ItemPointer heap_tid)
 	BlockNumber insertPage = InvalidBlockNumber;
 	ListInfo	listInfo;
 	BlockNumber originalInsertPage;
+	IvfflatSupport support;
 
 	/* Detoast once for all calls */
 	value = PointerGetDatum(PG_DETOAST_DATUM(values[0]));
 
+	/* Init support */
+	IvfflatInitSupport(&support, index);
+
 	/* Normalize if needed */
-	normprocinfo = IvfflatOptionalProcInfo(index, IVFFLAT_NORM_PROC);
+	normprocinfo = support.normprocinfo;
 	if (normprocinfo != NULL)
 	{
 		Oid			collation = index->rd_indcollation[0];
@@ -101,6 +107,36 @@ InsertTuple(Relation index, Datum *values, bool *isnull, ItemPointer heap_tid)
 	FindInsertPage(index, &value, &insertPage, &listInfo);
 	Assert(BlockNumberIsValid(insertPage));
 	originalInsertPage = insertPage;
+
+	/* Quantize if needed */
+	if (support.is_sq8)
+	{
+		if (support.is_halfvec)
+		{
+			HalfVector *hvec = DatumGetHalfVector(value);
+
+			/* HalfVector uses unused field similarly - check if already quantized */
+			if (!hvec->unused)
+			{
+				VectorSQ8 *vecSq8 = palloc(VECTOR_SQ8_SIZE(hvec->dim));
+
+				QuantizeHalfVector(hvec, vecSq8);
+				value = PointerGetDatum(vecSq8);
+			}
+		}
+		else
+		{
+			Vector *vec = DatumGetVector(value);
+
+			if (!vec->unused)
+			{
+				VectorSQ8 *vecSq8 = palloc(VECTOR_SQ8_SIZE(vec->dim));
+
+				QuantizeVector(vec, vecSq8);
+				value = PointerGetDatum(vecSq8);
+			}
+		}
+	}
 
 	/* Form tuple */
 	itup = index_form_tuple(RelationGetDescr(index), &value, isnull);

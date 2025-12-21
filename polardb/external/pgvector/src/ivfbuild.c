@@ -58,10 +58,10 @@ AddSample(Datum *values, IvfflatBuildState * buildstate)
 	 */
 	if (buildstate->kmeansnormprocinfo != NULL)
 	{
-		if (!IvfflatCheckNorm(buildstate->kmeansnormprocinfo, buildstate->collation, value))
+		if (!IvfflatCheckNorm(buildstate->kmeansnormprocinfo, buildstate->support.collation, value))
 			return;
 
-		value = IvfflatNormValue(buildstate->typeInfo, buildstate->collation, value);
+		value = IvfflatNormValue(buildstate->typeInfo, buildstate->support.collation, value);
 	}
 
 	if (samples->length < targsamples)
@@ -154,18 +154,18 @@ AddTupleToSort(ItemPointer tid, Datum *values, IvfflatBuildState * buildstate)
 	Datum		value = PointerGetDatum(PG_DETOAST_DATUM(values[0]));
 
 	/* Normalize if needed */
-	if (buildstate->normprocinfo != NULL)
+	if (buildstate->support.normprocinfo != NULL)
 	{
-		if (!IvfflatCheckNorm(buildstate->normprocinfo, buildstate->collation, value))
+		if (!IvfflatCheckNorm(buildstate->support.normprocinfo, buildstate->support.collation, value))
 			return;
 
-		value = IvfflatNormValue(buildstate->typeInfo, buildstate->collation, value);
+		value = IvfflatNormValue(buildstate->typeInfo, buildstate->support.collation, value);
 	}
 
 	/* Find the list that minimizes the distance */
 	for (int i = 0; i < centers->length; i++)
 	{
-		distance = DatumGetFloat8(FunctionCall2Coll(buildstate->procinfo, buildstate->collation, value, PointerGetDatum(VectorArrayGet(centers, i))));
+		distance = DatumGetFloat8(FunctionCall2Coll(buildstate->support.procinfo, buildstate->support.collation, value, PointerGetDatum(VectorArrayGet(centers, i))));
 
 		if (distance < minDistance)
 		{
@@ -179,6 +179,36 @@ AddTupleToSort(ItemPointer tid, Datum *values, IvfflatBuildState * buildstate)
 	buildstate->listSums[closestCenter] += minDistance;
 	buildstate->listCounts[closestCenter]++;
 #endif
+
+	/* Quantize if needed */
+	if (buildstate->support.is_sq8)
+	{
+		if (buildstate->support.is_halfvec)
+		{
+			HalfVector *hvec = DatumGetHalfVector(value);
+
+			/* HalfVector uses unused field similarly - check if already quantized */
+			if (!hvec->unused)
+			{
+				VectorSQ8 *vecSq8 = palloc(VECTOR_SQ8_SIZE(hvec->dim));
+
+				QuantizeHalfVector(hvec, vecSq8);
+				value = PointerGetDatum(vecSq8);
+			}
+		}
+		else
+		{
+			Vector *vec = DatumGetVector(value);
+
+			if (!vec->unused)
+			{
+				VectorSQ8 *vecSq8 = palloc(VECTOR_SQ8_SIZE(vec->dim));
+
+				QuantizeVector(vec, vecSq8);
+				value = PointerGetDatum(vecSq8);
+			}
+		}
+	}
 
 	/* Create a virtual tuple */
 	ExecClearTuple(slot);
@@ -349,10 +379,8 @@ InitBuildState(IvfflatBuildState * buildstate, Relation heap, Relation index, In
 	buildstate->indtuples = 0;
 
 	/* Get support functions */
-	buildstate->procinfo = index_getprocinfo(index, 1, IVFFLAT_DISTANCE_PROC);
-	buildstate->normprocinfo = IvfflatOptionalProcInfo(index, IVFFLAT_NORM_PROC);
+	IvfflatInitSupport(&buildstate->support, index);
 	buildstate->kmeansnormprocinfo = IvfflatOptionalProcInfo(index, IVFFLAT_KMEANS_NORM_PROC);
-	buildstate->collation = index->rd_indcollation[0];
 
 	/* Require more than one dimension for spherical k-means */
 	if (buildstate->kmeansnormprocinfo != NULL && buildstate->dimensions == 1)
@@ -551,7 +579,7 @@ PrintKmeansMetrics(IvfflatBuildState * buildstate)
 				if (j == i)
 					continue;
 
-				distance = DatumGetFloat8(FunctionCall2Coll(buildstate->procinfo, buildstate->collation, PointerGetDatum(VectorArrayGet(buildstate->centers, i)), PointerGetDatum(VectorArrayGet(buildstate->centers, j))));
+				distance = DatumGetFloat8(FunctionCall2Coll(buildstate->support.procinfo, buildstate->support.collation, PointerGetDatum(VectorArrayGet(buildstate->centers, i)), PointerGetDatum(VectorArrayGet(buildstate->centers, j))));
 				distance = (buildstate->listSums[i] + buildstate->listSums[j]) / distance;
 
 				if (distance > max)

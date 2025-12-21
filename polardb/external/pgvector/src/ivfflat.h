@@ -12,6 +12,7 @@
 #include "utils/sampling.h"
 #include "utils/tuplesort.h"
 #include "vector.h"
+#include "sq8utils.h"
 
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
@@ -172,6 +173,25 @@ typedef struct IvfflatTypeInfo
 	void		(*sumCenter) (Pointer v, float *x);
 }			IvfflatTypeInfo;
 
+typedef enum IvfflatDistType
+{
+	IVFFLAT_DIST_L2,
+	IVFFLAT_DIST_IP,
+	IVFFLAT_DIST_NEG_IP,
+	IVFFLAT_DIST_COSINE,
+	IVFFLAT_DIST_OTHER
+}			IvfflatDistType;
+
+typedef struct IvfflatSupport
+{
+	FmgrInfo   *procinfo;
+	FmgrInfo   *normprocinfo;
+	Oid			collation;
+	bool		is_sq8;
+	bool		is_halfvec;
+	IvfflatDistType distType;
+}			IvfflatSupport;
+
 typedef struct IvfflatBuildState
 {
 	/* Info */
@@ -190,10 +210,8 @@ typedef struct IvfflatBuildState
 	double		reltuples;
 
 	/* Support functions */
-	FmgrInfo   *procinfo;
-	FmgrInfo   *normprocinfo;
+	IvfflatSupport support;
 	FmgrInfo   *kmeansnormprocinfo;
-	Oid			collation;
 
 	/* Variables */
 	VectorArray samples;
@@ -276,9 +294,7 @@ typedef struct IvfflatScanOpaqueData
 	BufferAccessStrategy bas;
 
 	/* Support functions */
-	FmgrInfo   *procinfo;
-	FmgrInfo   *normprocinfo;
-	Oid			collation;
+	IvfflatSupport support;
 	Datum		(*distfunc) (FmgrInfo *flinfo, Oid collation, Datum arg1, Datum arg2);
 
 	/* Lists */
@@ -286,6 +302,7 @@ typedef struct IvfflatScanOpaqueData
 	BlockNumber *listPages;
 	int			listIndex;
 	IvfflatScanList *lists;
+	VectorSQ8  *q_sq8;		/* Cached quantized query vector for SQ8 indexes */
 }			IvfflatScanOpaqueData;
 
 typedef IvfflatScanOpaqueData * IvfflatScanOpaque;
@@ -311,6 +328,7 @@ VectorArray VectorArrayInit(int maxlen, int dimensions, Size itemsize);
 void		VectorArrayFree(VectorArray arr);
 void		IvfflatKmeans(Relation index, VectorArray samples, VectorArray centers, const IvfflatTypeInfo * typeInfo);
 FmgrInfo   *IvfflatOptionalProcInfo(Relation index, uint16 procnum);
+void		IvfflatInitSupport(IvfflatSupport * support, Relation index);
 Datum		IvfflatNormValue(const IvfflatTypeInfo * typeInfo, Oid collation, Datum value);
 bool		IvfflatCheckNorm(FmgrInfo *procinfo, Oid collation, Datum value);
 int			IvfflatGetLists(Relation index);

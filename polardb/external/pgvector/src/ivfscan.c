@@ -60,7 +60,7 @@ GetScanLists(IndexScanDesc scan, Datum value)
 			double		distance;
 
 			/* Use procinfo from the index instead of scan key for performance */
-			distance = DatumGetFloat8(so->distfunc(so->procinfo, so->collation, PointerGetDatum(&list->center), value));
+			distance = DatumGetFloat8(so->distfunc(so->support.procinfo, so->support.collation, PointerGetDatum(&list->center), value));
 
 			if (listCount < so->maxProbes)
 			{
@@ -107,7 +107,73 @@ GetScanLists(IndexScanDesc scan, Datum value)
 }
 
 /*
- * Get items
+ * Calculate the distance between values
+ */
+static inline double
+IvfflatGetDistance(Datum indexDatum, Datum queryDatum, IvfflatScanOpaque so)
+{
+	/* Treat NULL query or index vectors as zero distance to match existing behavior */
+	if (DatumGetPointer(indexDatum) == NULL || DatumGetPointer(queryDatum) == NULL)
+		return 0.0;
+
+	if (so->support.is_sq8)
+	{
+		Datum		detoasted = PointerGetDatum(PG_DETOAST_DATUM(indexDatum));
+		Vector *storedVec = (Vector *) DatumGetPointer(detoasted);
+
+		/* Check if stored vector is actually quantized */
+		if (storedVec->unused)
+		{
+			/* Stored is SQ8 */
+			VectorSQ8 *storedSq8 = (VectorSQ8 *) storedVec;
+			double		distance;
+
+			/* If we have cached quantized query, use it for best performance */
+			if (so->q_sq8 != NULL)
+			{
+				switch (so->support.distType)
+				{
+					case IVFFLAT_DIST_L2:
+						distance = L2SquaredDistanceSQ8(storedSq8, so->q_sq8);
+						break;
+					case IVFFLAT_DIST_IP:
+						distance = InnerProductSQ8(storedSq8, so->q_sq8);
+						break;
+					case IVFFLAT_DIST_NEG_IP:
+						distance = -InnerProductSQ8(storedSq8, so->q_sq8);
+						break;
+					case IVFFLAT_DIST_COSINE:
+						distance = CosineDistanceSQ8(storedSq8, so->q_sq8);
+						break;
+					default:
+						distance = 0.0;
+						break;
+				}
+			}
+			else
+			{
+				/* Fallback (should not happen for valid SQ8 path) */
+				distance = DatumGetFloat8(so->distfunc(so->support.procinfo, so->support.collation, indexDatum, queryDatum));
+			}
+
+			/* Free detoasted datum if it was a copy */
+			if (DatumGetPointer(detoasted) != DatumGetPointer(indexDatum))
+				pfree(DatumGetPointer(detoasted));
+
+			return distance;
+		}
+
+		/* Free detoasted datum if it was a copy */
+		if (DatumGetPointer(detoasted) != DatumGetPointer(indexDatum))
+			pfree(DatumGetPointer(detoasted));
+	}
+
+	/* Default float distance */
+	return DatumGetFloat8(so->distfunc(so->support.procinfo, so->support.collation, indexDatum, queryDatum));
+}
+
+/*
+ * Get scan items
  */
 static void
 GetScanItems(IndexScanDesc scan, Datum value)
@@ -153,7 +219,7 @@ GetScanItems(IndexScanDesc scan, Datum value)
 				 * performance
 				 */
 				ExecClearTuple(slot);
-				slot->tts_values[0] = so->distfunc(so->procinfo, so->collation, datum, value);
+				slot->tts_values[0] = Float8GetDatum(IvfflatGetDistance(datum, value, so));
 				slot->tts_isnull[0] = false;
 				slot->tts_values[1] = PointerGetDatum(&itup->t_tid);
 				slot->tts_isnull[1] = false;
@@ -208,11 +274,44 @@ GetScanValue(IndexScanDesc scan)
 		Assert(!VARATT_IS_EXTENDED(DatumGetPointer(value)));
 
 		/* Normalize if needed */
-		if (so->normprocinfo != NULL)
+		if (so->support.normprocinfo != NULL)
 		{
 			MemoryContext oldCtx = MemoryContextSwitchTo(so->tmpCtx);
 
-			value = IvfflatNormValue(so->typeInfo, so->collation, value);
+			value = IvfflatNormValue(so->typeInfo, so->support.collation, value);
+
+			MemoryContextSwitchTo(oldCtx);
+		}
+
+		/* Quantize if needed */
+		if (so->support.is_sq8)
+		{
+			MemoryContext oldCtx = MemoryContextSwitchTo(so->tmpCtx);
+
+			if (so->support.is_halfvec)
+			{
+				HalfVector *hvec = DatumGetHalfVector(value);
+
+				if (!hvec->unused)
+				{
+					so->q_sq8 = palloc(VECTOR_SQ8_SIZE(hvec->dim));
+					QuantizeHalfVector(hvec, so->q_sq8);
+				}
+				else
+					so->q_sq8 = (VectorSQ8 *) hvec;
+			}
+			else
+			{
+				Vector *vec = DatumGetVector(value);
+
+				if (!vec->unused)
+				{
+					so->q_sq8 = palloc(VECTOR_SQ8_SIZE(vec->dim));
+					QuantizeVector(vec, so->q_sq8);
+				}
+				else
+					so->q_sq8 = (VectorSQ8 *) vec;
+			}
 
 			MemoryContextSwitchTo(oldCtx);
 		}
@@ -273,9 +372,7 @@ ivfflatbeginscan(Relation index, int nkeys, int norderbys)
 	so->dimensions = dimensions;
 
 	/* Set support functions */
-	so->procinfo = index_getprocinfo(index, 1, IVFFLAT_DISTANCE_PROC);
-	so->normprocinfo = IvfflatOptionalProcInfo(index, IVFFLAT_NORM_PROC);
-	so->collation = index->rd_indcollation[0];
+	IvfflatInitSupport(&so->support, index);
 
 	so->tmpCtx = AllocSetContextCreate(CurrentMemoryContext,
 									   "Ivfflat scan temporary context",

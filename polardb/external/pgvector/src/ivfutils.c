@@ -9,6 +9,21 @@
 #include "ivfflat.h"
 #include "storage/bufmgr.h"
 
+extern Datum l2_distance(PG_FUNCTION_ARGS);
+extern Datum vector_l2_squared_distance(PG_FUNCTION_ARGS);
+extern Datum inner_product(PG_FUNCTION_ARGS);
+extern Datum vector_negative_inner_product(PG_FUNCTION_ARGS);
+extern Datum cosine_distance(PG_FUNCTION_ARGS);
+extern Datum l2_normalize(PG_FUNCTION_ARGS);
+
+/* HalfVec distance functions */
+extern Datum halfvec_l2_distance(PG_FUNCTION_ARGS);
+extern Datum halfvec_l2_squared_distance(PG_FUNCTION_ARGS);
+extern Datum halfvec_inner_product(PG_FUNCTION_ARGS);
+extern Datum halfvec_negative_inner_product(PG_FUNCTION_ARGS);
+extern Datum halfvec_cosine_distance(PG_FUNCTION_ARGS);
+extern Datum halfvec_l2_normalize(PG_FUNCTION_ARGS);
+
 /*
  * Allocate a vector array
  */
@@ -62,6 +77,64 @@ IvfflatOptionalProcInfo(Relation index, uint16 procnum)
 		return NULL;
 
 	return index_getprocinfo(index, 1, procnum);
+}
+
+/*
+ * Init support functions
+ */
+void
+IvfflatInitSupport(IvfflatSupport * support, Relation index)
+{
+	const IvfflatTypeInfo *typeInfo;
+
+	support->procinfo = index_getprocinfo(index, 1, IVFFLAT_DISTANCE_PROC);
+	support->collation = index->rd_indcollation[0];
+	support->normprocinfo = IvfflatOptionalProcInfo(index, IVFFLAT_NORM_PROC);
+
+	typeInfo = IvfflatGetTypeInfo(index);
+
+	/* Check for Vector type SQ8 support */
+	support->is_sq8 = (typeInfo->normalize == l2_normalize) &&
+					  (support->procinfo->fn_addr == l2_distance ||
+					   support->procinfo->fn_addr == vector_l2_squared_distance ||
+					   support->procinfo->fn_addr == inner_product ||
+					   support->procinfo->fn_addr == vector_negative_inner_product ||
+					   support->procinfo->fn_addr == cosine_distance);
+	support->is_halfvec = false;
+
+	/* Check for HalfVector type SQ8 support */
+	if (!support->is_sq8 && typeInfo->normalize == halfvec_l2_normalize)
+	{
+		support->is_sq8 = (support->procinfo->fn_addr == halfvec_l2_distance ||
+						   support->procinfo->fn_addr == halfvec_l2_squared_distance ||
+						   support->procinfo->fn_addr == halfvec_inner_product ||
+						   support->procinfo->fn_addr == halfvec_negative_inner_product ||
+						   support->procinfo->fn_addr == halfvec_cosine_distance);
+		support->is_halfvec = support->is_sq8;
+	}
+
+	/* Determine distance type for Vector */
+	if (support->procinfo->fn_addr == l2_distance ||
+		support->procinfo->fn_addr == vector_l2_squared_distance)
+		support->distType = IVFFLAT_DIST_L2;
+	else if (support->procinfo->fn_addr == inner_product)
+		support->distType = IVFFLAT_DIST_IP;
+	else if (support->procinfo->fn_addr == vector_negative_inner_product)
+		support->distType = IVFFLAT_DIST_NEG_IP;
+	else if (support->procinfo->fn_addr == cosine_distance)
+		support->distType = IVFFLAT_DIST_COSINE;
+	/* Determine distance type for HalfVector */
+	else if (support->procinfo->fn_addr == halfvec_l2_distance ||
+			 support->procinfo->fn_addr == halfvec_l2_squared_distance)
+		support->distType = IVFFLAT_DIST_L2;
+	else if (support->procinfo->fn_addr == halfvec_inner_product)
+		support->distType = IVFFLAT_DIST_IP;
+	else if (support->procinfo->fn_addr == halfvec_negative_inner_product)
+		support->distType = IVFFLAT_DIST_NEG_IP;
+	else if (support->procinfo->fn_addr == halfvec_cosine_distance)
+		support->distType = IVFFLAT_DIST_COSINE;
+	else
+		support->distType = IVFFLAT_DIST_OTHER;
 }
 
 /*
