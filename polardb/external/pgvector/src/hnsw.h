@@ -120,6 +120,8 @@ extern int	hnsw_ef_search;
 extern int	hnsw_iterative_scan;
 extern int	hnsw_max_scan_tuples;
 extern double hnsw_scan_mem_multiplier;
+extern int	hnsw_gorder_window_size;
+extern bool	hnsw_enable_gorder;
 extern int	hnsw_lock_tranche_id;
 
 typedef enum HnswIterativeScanMode

@@ -8,6 +8,9 @@
  * by maintenance_work_mem), we materialize the graph to disk (see
  * FlushPages()), and switch to the on-disk phase.
  *
+ * After the in-memory phase but before writing to disk, Gorder graph reordering
+ * is optionally applied to optimize cache locality (see hnswreorder.c).
+ *
  * In a parallel build, a large contiguous chunk of shared memory is allocated
  * to hold the graph. Each worker process has its own HnswBuildState struct in
  * private memory, which contains information that doesn't change throughout
@@ -47,6 +50,7 @@
 #include "catalog/pg_type_d.h"
 #include "commands/progress.h"
 #include "hnsw.h"
+#include "hnswreorder.h"
 #include "miscadmin.h"
 #include "optimizer/optimizer.h"
 #include "storage/bufmgr.h"
@@ -299,6 +303,15 @@ FlushPages(HnswBuildState * buildstate)
 #endif
 
 	CreateMetaPage(buildstate);
+
+	/*
+	 * Apply Gorder reordering to optimize cache locality.
+	 * This reorders the element linked list BEFORE CreateGraphPages(),
+	 * so elements are written to disk in the optimal order.
+	 * This avoids the need to move data after it's written.
+	 */
+	HnswGorderReorder(buildstate);
+
 	CreateGraphPages(buildstate);
 	WriteNeighborTuples(buildstate);
 
