@@ -3,6 +3,25 @@
 
 #include "hnsw.h"
 
+/* SIMD support detection and configuration */
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#define HNSW_SIMD_X86
+#include <immintrin.h>
+
+/* CPU feature detection flags */
+extern bool hnsw_has_avx2;
+extern bool hnsw_has_avx512;
+
+/* Initialize SIMD capability detection (call once at startup) */
+void HnswInitSimdCapabilities(void);
+
+/* SIMD-optimized neighbor intersection functions */
+int ComputeIntersectionCountSIMD(const int *arr1, int len1, const int *arr2, int len2);
+int ComputeIntersectionCountAVX2(const int *arr1, int len1, const int *arr2, int len2);
+int ComputeIntersectionCountAVX512(const int *arr1, int len1, const int *arr2, int len2);
+
+#endif /* HNSW_SIMD_X86 */
+
 /*
  * Gorder Algorithm Implementation for HNSW Graph Reordering
  * 
@@ -19,27 +38,9 @@
 
 /* Configuration parameters */
 #define GORDER_DEFAULT_WINDOW_SIZE 5
-#define GORDER_WINDOW_SIZE 5             /* Sliding window size for Gorder algorithm */
 #define GORDER_HUB_THRESHOLD_FACTOR 1.0  /* sqrt(N) threshold for hub filtering */
 #define GORDER_MAX_SCORE 1000000  /* Maximum score for Unit Heap buckets */
 
-/*
- * Bitset - compact bit array for O(1) neighbor membership testing
- * Each vertex has bitsets for out-neighbors and in-neighbors
- */
-typedef struct Bitset
-{
-	int		numBits;         /* Total number of bits (vertices) */
-	int		numWords;        /* Number of 64-bit words */
-	uint64	*words;          /* Bit array storage */
-} Bitset;
-
-/* Bitset utility functions */
-Bitset *CreateBitset(int numBits);
-void FreeBitset(Bitset *bitset);
-void BitsetSet(Bitset *bitset, int bitIndex);
-bool BitsetTest(Bitset *bitset, int bitIndex);
-void BitsetClear(Bitset *bitset, int bitIndex);
 
 /*
  * Unit Heap Node - represents a vertex in the priority queue
@@ -78,8 +79,6 @@ typedef struct GorderVertex
 	int outDegree;                   /* Number of out-neighbors */
 	int *inNeighbors;                /* Array of in-neighbor indices */
 	int inDegree;                    /* Number of in-neighbors */
-	Bitset *outNeighborBits;         /* Bitset for O(1) out-neighbor lookup */
-	Bitset *inNeighborBits;          /* Bitset for O(1) in-neighbor lookup */
 	bool visited;                    /* Used during traversal */
 	int newId;                       /* New ID after reordering (-1 if not assigned) */
 } GorderVertex;
@@ -132,5 +131,8 @@ void ApplyReordering(GorderContext *ctx);
 int ComputeSiblingScore(GorderContext *ctx, int u, int v);
 int ComputeNeighborScore(GorderContext *ctx, int u, int v);
 void UpdateScoresForVertex(GorderContext *ctx, int vertexIdx, int operation);
+
+/* Scalar fallback for intersection computation */
+int ComputeIntersectionCountScalar(const int *arr1, int len1, const int *arr2, int len2);
 
 #endif   /* HNSWREORDER_H */

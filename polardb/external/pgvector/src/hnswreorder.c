@@ -1,12 +1,60 @@
 #include "postgres.h"
 
 #include <math.h>
+#include <string.h>
 
 #include "hnswreorder.h"
 #include "hnsw.h"
 #include "storage/bufmgr.h"
 #include "utils/memutils.h"
 #include "utils/hsearch.h"
+
+#ifdef HNSW_SIMD_X86
+#include <cpuid.h>
+
+/* Global SIMD capability flags */
+bool hnsw_has_avx2 = false;
+bool hnsw_has_avx512 = false;
+static bool hnsw_simd_initialized = false;
+
+/*
+ * HnswInitSimdCapabilities - Detect CPU SIMD capabilities at runtime
+ * 
+ * Uses CPUID to detect AVX2 and AVX-512F support.
+ * This should be called once during extension initialization.
+ */
+void
+HnswInitSimdCapabilities(void)
+{
+	unsigned int eax, ebx, ecx, edx;
+	unsigned int max_level;
+
+	if (hnsw_simd_initialized)
+		return;
+
+	hnsw_simd_initialized = true;
+
+	/* Get max CPUID level */
+	__cpuid(0, max_level, ebx, ecx, edx);
+
+	if (max_level >= 7)
+	{
+		/* Check for AVX2 and AVX-512F */
+		__cpuid_count(7, 0, eax, ebx, ecx, edx);
+
+		/* AVX2: bit 5 of EBX */
+		hnsw_has_avx2 = (ebx & (1 << 5)) != 0;
+
+		/* AVX-512F: bit 16 of EBX */
+		hnsw_has_avx512 = (ebx & (1 << 16)) != 0;
+	}
+
+	elog(DEBUG1, "HNSW SIMD capabilities: AVX2=%s, AVX512=%s",
+		 hnsw_has_avx2 ? "yes" : "no",
+		 hnsw_has_avx512 ? "yes" : "no");
+}
+
+#endif /* HNSW_SIMD_X86 */
 
 /*
  * CreateUnitHeap - Create a bucket-based priority queue
@@ -377,6 +425,8 @@ ExtractGraphStructure(GorderContext *ctx)
 		}
 
 		/* Second pass: Resolve neighbor indices using O(1) hash lookup */
+		/* Parallelize: Each vertex processes its neighbors independently */
+		#pragma omp parallel for schedule(dynamic, 64) private(j) num_threads(72)
 		for (i = 0; i < ctx->numVertices; i++)
 		{
 			GorderVertex *v = &ctx->vertices[i];
@@ -393,6 +443,8 @@ ExtractGraphStructure(GorderContext *ctx)
 				if (entry != NULL)
 				{
 					v->outNeighbors[j] = entry->idx;
+					/* Atomic increment for thread-safe in-degree counting */
+					#pragma omp atomic
 					inDegrees[entry->idx]++;
 				}
 			}
@@ -410,6 +462,8 @@ ExtractGraphStructure(GorderContext *ctx)
 	}
 
 	/* Third pass: Fill in-neighbor arrays */
+	/* Parallelize with atomic counters for thread safety */
+	#pragma omp parallel for schedule(dynamic, 64) private(j) num_threads(72)
 	for (i = 0; i < ctx->numVertices; i++)
 	{
 		GorderVertex *v = &ctx->vertices[i];
@@ -420,7 +474,12 @@ ExtractGraphStructure(GorderContext *ctx)
 
 			if (neighborIdx >= 0)
 			{
-				inNeighborLists[neighborIdx][inNeighborCounts[neighborIdx]++] = i;
+				int pos;
+				/* Atomic fetch-and-add to get unique position */
+				#pragma omp atomic capture
+				pos = inNeighborCounts[neighborIdx]++;
+				
+				inNeighborLists[neighborIdx][pos] = i;
 			}
 		}
 	}
@@ -440,27 +499,21 @@ ExtractGraphStructure(GorderContext *ctx)
 }
 
 /*
- * ComputeSiblingScore - Compute sibling score between two vertices
+ * ComputeIntersectionCountScalar - Scalar fallback for intersection counting
  * 
- * S_s(u, v) = |N_in(u) ∩ N_in(v)|
- * 
- * Returns the number of common in-neighbors.
+ * Simple O(n*m) nested loop. Used when arrays are small or SIMD unavailable.
  */
 int
-ComputeSiblingScore(GorderContext *ctx, int u, int v)
+ComputeIntersectionCountScalar(const int *arr1, int len1, const int *arr2, int len2)
 {
-	GorderVertex *vu = &ctx->vertices[u];
-	GorderVertex *vv = &ctx->vertices[v];
-	int			count = 0;
-	int			i,
-				j;
+	int count = 0;
+	int i, j;
 
-	/* Simple nested loop for small in-neighbor lists */
-	for (i = 0; i < vu->inDegree; i++)
+	for (i = 0; i < len1; i++)
 	{
-		for (j = 0; j < vv->inDegree; j++)
+		for (j = 0; j < len2; j++)
 		{
-			if (vu->inNeighbors[i] == vv->inNeighbors[j])
+			if (arr1[i] == arr2[j])
 			{
 				count++;
 				break;
@@ -469,6 +522,202 @@ ComputeSiblingScore(GorderContext *ctx, int u, int v)
 	}
 
 	return count;
+}
+
+#ifdef HNSW_SIMD_X86
+
+/*
+ * ComputeIntersectionCountAVX2 - AVX2 optimized intersection counting
+ * 
+ * Uses 256-bit SIMD to compare 8 integers in parallel.
+ * For each element in arr1, broadcast it and compare against 8 elements of arr2.
+ */
+int
+ComputeIntersectionCountAVX2(const int *arr1, int len1, const int *arr2, int len2)
+{
+	int count = 0;
+	int i, j;
+
+	/* Fall back to scalar for very small arrays */
+	if (len2 < 8)
+		return ComputeIntersectionCountScalar(arr1, len1, arr2, len2);
+
+	for (i = 0; i < len1; i++)
+	{
+		int target = arr1[i];
+		bool found = false;
+
+		/* Broadcast target value to all 8 lanes */
+		__m256i target_vec = _mm256_set1_epi32(target);
+
+		/* Process arr2 in chunks of 8 */
+		for (j = 0; j <= len2 - 8; j += 8)
+		{
+			/* Load 8 integers from arr2 */
+			__m256i arr2_vec = _mm256_loadu_si256((const __m256i *)(arr2 + j));
+
+			/* Compare for equality: result has 0xFFFFFFFF where equal */
+			__m256i cmp_result = _mm256_cmpeq_epi32(target_vec, arr2_vec);
+
+			/* Check if any lane matched */
+			int mask = _mm256_movemask_ps(_mm256_castsi256_ps(cmp_result));
+			if (mask != 0)
+			{
+				found = true;
+				break;
+			}
+		}
+
+		/* Handle remaining elements with scalar comparison */
+		if (!found)
+		{
+			for (; j < len2; j++)
+			{
+				if (target == arr2[j])
+				{
+					found = true;
+					break;
+				}
+			}
+		}
+
+		if (found)
+			count++;
+	}
+
+	return count;
+}
+
+/*
+ * ComputeIntersectionCountAVX512 - AVX-512 optimized intersection counting
+ * 
+ * Uses 512-bit SIMD to compare 16 integers in parallel.
+ * Provides even better throughput on supported CPUs.
+ */
+int
+ComputeIntersectionCountAVX512(const int *arr1, int len1, const int *arr2, int len2)
+{
+	int count = 0;
+	int i, j;
+
+	/* Fall back to AVX2 for smaller arrays or non-AVX512 fallback */
+	if (len2 < 16)
+		return ComputeIntersectionCountAVX2(arr1, len1, arr2, len2);
+
+	for (i = 0; i < len1; i++)
+	{
+		int target = arr1[i];
+		bool found = false;
+
+		/* Broadcast target value to all 16 lanes */
+		__m512i target_vec = _mm512_set1_epi32(target);
+
+		/* Process arr2 in chunks of 16 */
+		for (j = 0; j <= len2 - 16; j += 16)
+		{
+			/* Load 16 integers from arr2 */
+			__m512i arr2_vec = _mm512_loadu_si512((const __m512i *)(arr2 + j));
+
+			/* Compare for equality: result is a 16-bit mask */
+			__mmask16 cmp_result = _mm512_cmpeq_epi32_mask(target_vec, arr2_vec);
+
+			/* Check if any lane matched */
+			if (cmp_result != 0)
+			{
+				found = true;
+				break;
+			}
+		}
+
+		/* Handle remaining elements with AVX2 or scalar */
+		if (!found && j < len2)
+		{
+			int remaining = len2 - j;
+
+			/* Use AVX2 for remaining 8+ elements */
+			if (remaining >= 8)
+			{
+				__m256i target_vec256 = _mm256_set1_epi32(target);
+				__m256i arr2_vec = _mm256_loadu_si256((const __m256i *)(arr2 + j));
+				__m256i cmp_result = _mm256_cmpeq_epi32(target_vec256, arr2_vec);
+				int mask = _mm256_movemask_ps(_mm256_castsi256_ps(cmp_result));
+				if (mask != 0)
+					found = true;
+				j += 8;
+			}
+
+			/* Scalar fallback for final elements */
+			if (!found)
+			{
+				for (; j < len2; j++)
+				{
+					if (target == arr2[j])
+					{
+						found = true;
+						break;
+					}
+				}
+			}
+		}
+
+		if (found)
+			count++;
+	}
+
+	return count;
+}
+
+/*
+ * ComputeIntersectionCountSIMD - Dispatcher for SIMD intersection counting
+ * 
+ * Selects the best available implementation based on CPU capabilities.
+ */
+int
+ComputeIntersectionCountSIMD(const int *arr1, int len1, const int *arr2, int len2)
+{
+	/* Ensure SIMD capabilities are initialized */
+	if (!hnsw_simd_initialized)
+		HnswInitSimdCapabilities();
+
+	/* Select best available implementation */
+	if (hnsw_has_avx512)
+		return ComputeIntersectionCountAVX512(arr1, len1, arr2, len2);
+	else if (hnsw_has_avx2)
+		return ComputeIntersectionCountAVX2(arr1, len1, arr2, len2);
+	else
+		return ComputeIntersectionCountScalar(arr1, len1, arr2, len2);
+}
+
+#endif /* HNSW_SIMD_X86 */
+
+/*
+ * ComputeSiblingScore - Compute sibling score between two vertices
+ * 
+ * S_s(u, v) = |N_in(u) ∩ N_in(v)|
+ * 
+ * Returns the number of common in-neighbors.
+ * Uses SIMD optimization when available for arrays larger than threshold.
+ */
+int
+ComputeSiblingScore(GorderContext *ctx, int u, int v)
+{
+	GorderVertex *vu = &ctx->vertices[u];
+	GorderVertex *vv = &ctx->vertices[v];
+
+	/* Empty arrays have no intersection */
+	if (vu->inDegree == 0 || vv->inDegree == 0)
+		return 0;
+
+#ifdef HNSW_SIMD_X86
+	/* Use SIMD for larger arrays (threshold: 8 elements for AVX2) */
+	if (vu->inDegree >= 4 || vv->inDegree >= 8)
+		return ComputeIntersectionCountSIMD(vu->inNeighbors, vu->inDegree,
+											vv->inNeighbors, vv->inDegree);
+#endif
+
+	/* Scalar fallback for small arrays or non-x86 platforms */
+	return ComputeIntersectionCountScalar(vu->inNeighbors, vu->inDegree,
+										  vv->inNeighbors, vv->inDegree);
 }
 
 /*
@@ -532,6 +781,10 @@ UpdateScoresForVertex(GorderContext *ctx, int centerIdx, int operation)
 	int			neighborIdx,
 				siblingIdx;
 	int			score;
+	int			parentIdx;
+	bool		isMutual;
+	int			k;
+	GorderVertex *parent;
 
 	/* 1. Update Neighbor Scores (S_n) */
 	/* 1a. For out-neighbors (and mutual) */
@@ -551,13 +804,12 @@ UpdateScoresForVertex(GorderContext *ctx, int centerIdx, int operation)
 	/* 1b. For in-neighbors (parents) that are NOT out-neighbors (to avoid double counting) */
 	for (i = 0; i < center->inDegree; i++)
 	{
-		int			parentIdx = center->inNeighbors[i];
+		parentIdx = center->inNeighbors[i];
 
 		if (parentIdx >= 0 && !ctx->vertices[parentIdx].visited)
 		{
 			/* Check if mutual (already handled in 1a) */
-			bool		isMutual = false;
-			int			k;
+			isMutual = false;
 
 			/* 
 			 * We iterate outNeighbors to check because it's usually small (M).
@@ -588,8 +840,8 @@ UpdateScoresForVertex(GorderContext *ctx, int centerIdx, int operation)
 	/* For each in-neighbor (parent) of center */
 	for (i = 0; i < center->inDegree; i++)
 	{
-		int			parentIdx = center->inNeighbors[i];
-		GorderVertex *parent = &ctx->vertices[parentIdx];
+		parentIdx = center->inNeighbors[i];
+		parent = &ctx->vertices[parentIdx];
 
 		/* Hub filtering: Skip super-hub parents */
 		if (parent->outDegree > ctx->hubThreshold)
@@ -781,6 +1033,10 @@ HnswGorderReorder(HnswBuildState *buildstate)
 	windowSize = HnswGetGorderWindowSize(buildstate->index);
 
 	/* Gorder reordering is always enabled (compile-time decision) */
+#ifdef HNSW_SIMD_X86
+	/* Initialize SIMD capabilities immediately */
+	HnswInitSimdCapabilities();
+#endif
 #ifdef HNSW_DISABLE_GORDER
 	{
 		elog(DEBUG1, "Gorder: Reordering disabled at compile time");

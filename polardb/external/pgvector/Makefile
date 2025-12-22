@@ -30,8 +30,9 @@ endif
 # For auto-vectorization:
 # - GCC (needs -ftree-vectorize OR -O3) - https://gcc.gnu.org/projects/tree-ssa/vectorization.html
 # - Clang (could use pragma instead) - https://llvm.org/docs/Vectorizers.html
-PG_CFLAGS += $(OPTFLAGS) -O2 -ftree-vectorize -fassociative-math -fno-signed-zeros -fno-trapping-math -Wno-error=declaration-after-statement -std=c17
-PG_CPPFLAGS += $(OPTFLAGS) -O2 -ftree-vectorize -fassociative-math -fno-signed-zeros -fno-trapping-math -Wno-error=declaration-after-statement
+PG_CFLAGS += $(OPTFLAGS) -O2 -ftree-vectorize -fassociative-math -fno-signed-zeros -fno-trapping-math -Wno-error=declaration-after-statement -std=c17 -fopenmp
+PG_CPPFLAGS += $(OPTFLAGS) -O2 -ftree-vectorize -fassociative-math -fno-signed-zeros -fno-trapping-math -Wno-error=declaration-after-statement -fopenmp
+SHLIB_LINK += -fopenmp
 # Debug GCC auto-vectorization
 # PG_CFLAGS += -fopt-info-vec
 
