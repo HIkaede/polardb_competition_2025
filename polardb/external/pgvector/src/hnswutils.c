@@ -891,12 +891,44 @@ HnswLoadElement(HnswElement element, double *distance, HnswQuery * q, Relation i
 }
 
 /*
+ * Calculate distance with ADSampling early termination
+ * Returns FLT_MAX if terminated early, otherwise the full distance
+ */
+static inline double
+HnswGetDistanceADSampling(Datum a, Datum b, HnswSupport * support, PQDistTable *pq_dist, double lowerBound)
+{
+	/* Treat NULL query or index vectors as zero distance */
+	if (DatumGetPointer(a) == NULL || DatumGetPointer(b) == NULL)
+		return 0;
+
+	/* PQ distance calculation with ADSampling */
+	if (support->is_pq && support->pqCodebook != NULL && pq_dist != NULL)
+	{
+		Vector *vecB = (Vector *) DatumGetPointer(b);
+		
+		/* Check if b is PQ encoded */
+		if (vecB->unused == PQ_ENCODING_STANDARD || vecB->unused == PQ_ENCODING_SHUFFLE)
+		{
+			VectorPQ *pqB = (VectorPQ *) vecB;
+			
+			/* Use ADSampling distance with early termination */
+			float result = PQL2SquaredDistanceADSampling(pqB, pq_dist, (float)lowerBound);
+			return (double) result;
+		}
+	}
+
+	/* Fallback to standard distance calculation */
+	return HnswGetDistance(a, b, support, pq_dist);
+}
+
+/*
  * Get the distance for an element
  */
 static double
 GetElementDistance(char *base, HnswElement element, HnswQuery * q, HnswSupport * support)
 {
 	Datum		value = HnswGetValue(base, element);
+
 
 	return HnswGetDistance(q->value, value, support, q->pq_dist);
 }
@@ -1183,13 +1215,14 @@ static void
 HnswLoadUnvisitedFromDisk(HnswElement element, HnswUnvisited * unvisited, int *unvisitedLength, visited_hash * v, Relation index, int m, int lm, int lc)
 {
 	ItemPointerData indextids[HNSW_MAX_M * 2];
+	int i;
 
 	*unvisitedLength = 0;
 
 	if (!HnswLoadNeighborTids(element, indextids, index, m, lm, lc))
 		return;
 
-	for (int i = 0; i < lm; i++)
+	for (i = 0; i < lm; i++)
 	{
 		ItemPointer indextid = &indextids[i];
 		bool		found;
@@ -1202,6 +1235,113 @@ HnswLoadUnvisitedFromDisk(HnswElement element, HnswUnvisited * unvisited, int *u
 		if (!found)
 			unvisited[(*unvisitedLength)++].indextid = *indextid;
 	}
+}
+
+/*
+ * Load unvisited neighbors from disk with PQ codes for batch distance calculation
+ * This is the PQLINK_CALC optimized version that loads inline PQ codes and
+ * computes distances using batch SIMD operations.
+ * 
+ * @param distances: output array of precomputed distances (NULL if not wanted)
+ * @param pqDistTable: precomputed query-to-centroid distance table
+ * @return: number of valid unvisited neighbors with computed distances
+ */
+static int
+HnswLoadUnvisitedFromDiskPQ(HnswElement element, HnswUnvisited * unvisited, 
+							int *unvisitedLength, visited_hash * v, 
+							Relation index, int m, int lm, int lc,
+							float *distances, PQDistTable *pqDistTable)
+{
+	ItemPointerData indextids[HNSW_MAX_M * 2];
+	uint8 pqCodesBuffer[HNSW_MAX_M * 2 * PQ_MAX_SUBVECTOR_NUM / 2];
+	int pqCodeBytes;
+	int validCount = 0;
+	int i;
+
+	*unvisitedLength = 0;
+
+	/* Load neighbor TIDs with PQ codes if available */
+	pqCodeBytes = HnswLoadNeighborTidsWithPQ(element, indextids, pqCodesBuffer,
+											  sizeof(pqCodesBuffer), index, m, lm, lc);
+	
+	if (pqCodeBytes < 0)
+		return 0;
+	
+	/* Build unvisited list */
+	for (i = 0; i < lm; i++)
+	{
+		ItemPointer indextid = &indextids[i];
+		bool		found;
+
+		if (!ItemPointerIsValid(indextid))
+			break;
+
+		tidhash_insert(v->tids, *indextid, &found);
+
+		if (!found)
+		{
+			unvisited[*unvisitedLength].indextid = *indextid;
+			(*unvisitedLength)++;
+			validCount++;
+		}
+	}
+	
+	/* If we have PQ codes and distance table, compute distances for unvisited neighbors */
+	if (pqCodeBytes > 0 && pqDistTable != NULL && distances != NULL && *unvisitedLength > 0)
+	{
+		int subvectorNum = pqDistTable->subvectorNum;
+		int clusterNum = pqDistTable->clusterNum;
+		int neighborIdx = 0;
+		int j;
+		
+		/* Iterate through all neighbors and compute distances for unvisited ones */
+		for (i = 0; i < lm && neighborIdx < *unvisitedLength; i++)
+		{
+			ItemPointerData tid = indextids[i];
+			
+			if (!ItemPointerIsValid(&tid))
+				break;
+			
+			/* Check if this neighbor matches the unvisited list (they are in order) */
+			if (ItemPointerEquals(&tid, &unvisited[neighborIdx].indextid))
+			{
+				/* Compute distance from inline PQ codes */
+				uint8 *neighborCodes = pqCodesBuffer + i * pqCodeBytes;
+				float dist = 0.0f;
+				
+				if (pqDistTable->useQuantized)
+				{
+					float qmin = pqDistTable->qmin;
+					float qscale = pqDistTable->qscale;
+					uint8 *distData = PQ_DIST_TABLE_UINT8_PTR(pqDistTable);
+					
+					for (j = 0; j < subvectorNum; j++)
+					{
+						int clusterIdx = (j % 2 == 0) ? 
+							PQ_GET_HIGH_NIBBLE(neighborCodes[j / 2]) :
+							PQ_GET_LOW_NIBBLE(neighborCodes[j / 2]);
+						dist += (float)distData[j * clusterNum + clusterIdx];
+					}
+					distances[neighborIdx] = qmin * subvectorNum + dist * qscale;
+				}
+				else
+				{
+					float *distData = PQ_DIST_TABLE_FLOAT_PTR(pqDistTable);
+					for (j = 0; j < subvectorNum; j++)
+					{
+						int clusterIdx = (j % 2 == 0) ? 
+							PQ_GET_HIGH_NIBBLE(neighborCodes[j / 2]) :
+							PQ_GET_LOW_NIBBLE(neighborCodes[j / 2]);
+						dist += distData[j * clusterNum + clusterIdx];
+					}
+					distances[neighborIdx] = dist;
+				}
+				neighborIdx++;
+			}
+		}
+	}
+	
+	return validCount;
 }
 
 /*
@@ -1224,6 +1364,16 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 	bool		inMemory = index == NULL;
 	int			patience_limit = patience > 0 ? patience : HNSW_SEARCH_PATIENCE;
 	int			steps_without_improvement = 0;
+	
+	/* Allocate buffer for precomputed PQ distances */
+	float	   *pqDistances = NULL;
+	bool		usePQBatch = false;
+	
+	if (!inMemory && support->is_pq && q->pq_dist != NULL)
+	{
+		pqDistances = palloc(lm * sizeof(float));
+		usePQBatch = true;
+	}
 
 	if (v == NULL)
 	{
@@ -1291,6 +1441,12 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 
 		if (inMemory)
 			HnswLoadUnvisitedFromMemory(base, cElement, unvisited, &unvisitedLength, v, lc, localNeighborhood, neighborhoodSize);
+		else if (usePQBatch)
+		{
+			/* Use PQ batch version with precomputed distances */
+			HnswLoadUnvisitedFromDiskPQ(cElement, unvisited, &unvisitedLength, v, 
+										index, m, lm, lc, pqDistances, q->pq_dist);
+		}
 		else
 			HnswLoadUnvisitedFromDisk(cElement, unvisited, &unvisitedLength, v, index, m, lm, lc);
 
@@ -1307,10 +1463,33 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 
 			f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
 
-			if (inMemory)
+		if (inMemory)
 			{
 				eElement = unvisited[i].element;
 				eDistance = GetElementDistance(base, eElement, q, support);
+			}
+			else if (usePQBatch && pqDistances != NULL && pqDistances[i] < FLT_MAX)
+			{
+				/* Use precomputed PQ distance from inline codes */
+				ItemPointer indextid = &unvisited[i].indextid;
+				BlockNumber blkno = ItemPointerGetBlockNumber(indextid);
+				OffsetNumber offno = ItemPointerGetOffsetNumber(indextid);
+				
+				eDistance = (double)pqDistances[i];
+				
+				/* Still need to load element for later use, but distance is precomputed */
+				eElement = NULL;
+				
+				/* Only load element if distance passes threshold */
+				if (eDistance < f->distance || alwaysAdd)
+				{
+					eElement = HnswInitElementFromBlock(blkno, offno);
+					/* Load minimal element data without computing distance again */
+					HnswLoadElementImpl(blkno, offno, NULL, q, index, support, inserting, NULL, &eElement);
+				}
+				
+				if (eElement == NULL && !(alwaysAdd || discarded != NULL))
+					continue;
 			}
 			else
 			{

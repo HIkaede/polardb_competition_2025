@@ -25,6 +25,10 @@
 #define PQ_KMEANS_ITERATIONS		12		/* K-means iteration count */
 #define PQ_SAMPLE_NUM				100000	/* Sample size for k-means */
 
+/* ADSampling (Adaptive Dimension Sampling) parameters */
+#define PQ_ADSAMPLING_EPSILON		2.1f	/* Tolerance parameter for early termination */
+#define PQ_ADSAMPLING_CHECK_INTERVAL	2	/* Check every N subvectors */
+
 /* Calculate number of bytes needed to store PQ codes */
 /* Each subvector uses 4 bits (for 16 clusters), so 2 subvectors per byte */
 #define VECTOR_PQ_CODE_BYTES(subvectorNum)	(((subvectorNum) + 1) / 2)
@@ -32,8 +36,10 @@
 /* PQ SIMD Batch Size - controls index reordering for shuffle instructions */
 #ifdef __AVX2__
 #define PQ_BATCH					2		/* AVX2: process 2 subvectors per shuffle */
+#define PQ_VECTORS_PER_BLOCK		16		/* AVX2: process 16 neighbors simultaneously */
 #else
 #define PQ_BATCH					1		/* Scalar: no reordering */
+#define PQ_VECTORS_PER_BLOCK		1		/* Scalar: process 1 neighbor at a time */
 #endif
 
 /* PQ Encoding Format Versions */
@@ -195,6 +201,16 @@ extern PQSDCTable *PQLoadSDCTable(Relation index, BlockNumber blkno);
 /* Rerank functions */
 extern float PQRerankL2Distance(VectorPQ *pq, Vector *originalQuery, 
 								PQCodebook *codebook);
+
+/* ADSampling distance computation with early termination */
+extern float PQL2SquaredDistanceADSampling(VectorPQ *a, PQDistTable *distTable, 
+										   float lowerBound);
+extern void PQInitADSamplingRatio(float *ratioArray, int subvectorNum);
+
+/* PQLINK_CALC: Batch distance computation for multiple neighbors */
+extern void PQL2SquaredDistanceBatch(float *distOut, PQDistTable *distTable,
+									 uint8 *neighborCodes, int neighborCount,
+									 int pqCodeBytes);
 
 /* Utility functions */
 extern void PQInit(void);

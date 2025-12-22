@@ -1024,6 +1024,345 @@ PQRerankL2Distance(VectorPQ *pq, Vector *originalQuery, PQCodebook *codebook)
 }
 
 /*
+ * Initialize ADSampling ratio array
+ * Formula from HNSW-Flash: ratio[i] = (i/D) * (1 + epsilon0/sqrt(i))^2
+ * 
+ * @param ratioArray: pre-allocated array of size (subvectorNum + 1)
+ * @param subvectorNum: number of subvectors (D)
+ */
+void
+PQInitADSamplingRatio(float *ratioArray, int subvectorNum)
+{
+	float	epsilon0 = PQ_ADSAMPLING_EPSILON;
+	int		i;
+	
+	ratioArray[0] = 0.0f;  /* Not used, but initialize for safety */
+	
+	for (i = 1; i <= subvectorNum; i++)
+	{
+		float	ratio_i = (float)i / (float)subvectorNum;
+		float	scale = 1.0f + epsilon0 / sqrtf((float)i);
+		ratioArray[i] = ratio_i * scale * scale;
+	}
+}
+
+/*
+ * Compute L2 squared distance with ADSampling early termination
+ * 
+ * This function computes partial distance sums and checks if the partial
+ * distance exceeds the threshold (lowerBound * ratio[i]) at each checkpoint.
+ * If it does, we can terminate early knowing this candidate is worse than
+ * the current best.
+ * 
+ * @param a: PQ encoded vector
+ * @param distTable: precomputed query-to-centroid distance table
+ * @param lowerBound: current best distance (for early termination)
+ * @return: FLT_MAX if terminated early, otherwise the full distance
+ */
+float
+PQL2SquaredDistanceADSampling(VectorPQ *a, PQDistTable *distTable, float lowerBound)
+{
+	int			subvectorNum = distTable->subvectorNum;
+	int			clusterNum = distTable->clusterNum;
+	uint8	   *codes = a->codes;
+	float		partialDist = 0.0f;
+	bool		useQuantized = distTable->useQuantized;
+	bool		isShuffleEncoded = (PQ_GET_ENCODING(a) == PQ_ENCODING_SHUFFLE);
+	int			i;
+	int			checkInterval = PQ_ADSAMPLING_CHECK_INTERVAL;
+	float		epsilon0 = PQ_ADSAMPLING_EPSILON;
+	
+	/* If lowerBound is not set (first candidate), use standard distance */
+	if (lowerBound <= 0.0f || lowerBound >= FLT_MAX)
+	{
+		return PQL2SquaredDistance(a, distTable);
+	}
+	
+	/* Process subvectors with periodic early termination checks */
+	if (useQuantized)
+	{
+		float qmin = distTable->qmin;
+		float qscale = distTable->qscale;
+		uint8 *distData = PQ_DIST_TABLE_UINT8_PTR(distTable);
+		uint32 partialSum = 0;
+		
+		for (i = 0; i < subvectorNum; i++)
+		{
+			int		clusterIdx;
+			
+			/* Extract cluster index */
+			if (isShuffleEncoded && clusterNum == 16 && PQ_BATCH > 1)
+			{
+				size_t byteIdx = PQ_SHUFFLE_INDEX(i, PQ_BATCH);
+				if (i % (PQ_BATCH << 1) >= PQ_BATCH)
+					clusterIdx = codes[byteIdx] & 0x0F;
+				else
+					clusterIdx = (codes[byteIdx] >> 4) & 0x0F;
+			}
+			else
+			{
+				if (i % 2 == 0)
+					clusterIdx = PQ_GET_HIGH_NIBBLE(codes[i / 2]);
+				else
+					clusterIdx = PQ_GET_LOW_NIBBLE(codes[i / 2]);
+			}
+			
+			/* Accumulate quantized distance */
+			partialSum += distData[i * clusterNum + clusterIdx];
+			
+			/* Check for early termination every checkInterval subvectors */
+			if ((i + 1) % checkInterval == 0)
+			{
+				/* Dequantize partial distance */
+				partialDist = qmin * (i + 1) + (float)partialSum * qscale;
+				
+				/* Compute threshold: lowerBound * ratio[i+1] */
+				float ratio_i = (float)(i + 1) / (float)subvectorNum;
+				float scale = 1.0f + epsilon0 / sqrtf((float)(i + 1));
+				float threshold = lowerBound * ratio_i * scale * scale;
+				
+				if (partialDist > threshold)
+				{
+					/* Early termination - this candidate is worse */
+					return FLT_MAX;
+				}
+			}
+		}
+		
+		/* Full distance computed */
+		return qmin * subvectorNum + (float)partialSum * qscale;
+	}
+	else
+	{
+		/* Float version */
+		float *distData = PQ_DIST_TABLE_FLOAT_PTR(distTable);
+		
+		for (i = 0; i < subvectorNum; i++)
+		{
+			int		clusterIdx;
+			
+			/* Extract cluster index */
+			if (isShuffleEncoded && clusterNum == 16 && PQ_BATCH > 1)
+			{
+				size_t byteIdx = PQ_SHUFFLE_INDEX(i, PQ_BATCH);
+				if (i % (PQ_BATCH << 1) >= PQ_BATCH)
+					clusterIdx = codes[byteIdx] & 0x0F;
+				else
+					clusterIdx = (codes[byteIdx] >> 4) & 0x0F;
+			}
+			else
+			{
+				if (i % 2 == 0)
+					clusterIdx = PQ_GET_HIGH_NIBBLE(codes[i / 2]);
+				else
+					clusterIdx = PQ_GET_LOW_NIBBLE(codes[i / 2]);
+			}
+			
+			/* Accumulate float distance */
+			partialDist += distData[i * clusterNum + clusterIdx];
+			
+			/* Check for early termination every checkInterval subvectors */
+			if ((i + 1) % checkInterval == 0)
+			{
+				/* Compute threshold */
+				float ratio_i = (float)(i + 1) / (float)subvectorNum;
+				float scale = 1.0f + epsilon0 / sqrtf((float)(i + 1));
+				float threshold = lowerBound * ratio_i * scale * scale;
+				
+				if (partialDist > threshold)
+				{
+					return FLT_MAX;
+				}
+			}
+		}
+		
+		return partialDist;
+	}
+}
+
+/*
+ * PQLINK_CALC: Batch distance computation for multiple neighbors
+ * 
+ * This is a key optimization from HNSW-Flash that computes distances to
+ * multiple neighbors simultaneously using SIMD. The neighbor PQ codes are
+ * stored in a special interleaved layout optimized for SIMD shuffle operations.
+ * 
+ * @param distOut: output array of distances (size >= neighborCount)
+ * @param distTable: precomputed query-to-centroid distance table
+ * @param neighborCodes: interleaved PQ codes for all neighbors
+ *                       Layout: For each byte position, codes from all 16 neighbors
+ *                       [byte0_neighbor0..15][byte1_neighbor0..15]...
+ * @param neighborCount: number of neighbors (should be <= PQ_VECTORS_PER_BLOCK)
+ * @param pqCodeBytes: number of bytes per PQ code
+ */
+void
+PQL2SquaredDistanceBatch(float *distOut, PQDistTable *distTable,
+						 uint8 *neighborCodes, int neighborCount,
+						 int pqCodeBytes)
+{
+	int		subvectorNum = distTable->subvectorNum;
+	int		clusterNum = distTable->clusterNum;
+	bool	useQuantized = distTable->useQuantized;
+	int		i, j;
+	
+	/* Only optimize for 16 clusters (4-bit codes) */
+	if (clusterNum != 16)
+	{
+		/* Fallback to scalar computation */
+		for (i = 0; i < neighborCount; i++)
+		{
+			float dist = 0.0f;
+			uint8 *codes = neighborCodes + i * pqCodeBytes;
+			
+			if (useQuantized)
+			{
+				float qmin = distTable->qmin;
+				float qscale = distTable->qscale;
+				uint8 *distData = PQ_DIST_TABLE_UINT8_PTR(distTable);
+				
+				for (j = 0; j < subvectorNum; j++)
+				{
+					int clusterIdx = (j % 2 == 0) ? 
+						PQ_GET_HIGH_NIBBLE(codes[j / 2]) :
+						PQ_GET_LOW_NIBBLE(codes[j / 2]);
+					dist += (float)distData[j * clusterNum + clusterIdx];
+				}
+				distOut[i] = qmin * subvectorNum + dist * qscale;
+			}
+			else
+			{
+				float *distData = PQ_DIST_TABLE_FLOAT_PTR(distTable);
+				for (j = 0; j < subvectorNum; j++)
+				{
+					int clusterIdx = (j % 2 == 0) ? 
+						PQ_GET_HIGH_NIBBLE(codes[j / 2]) :
+						PQ_GET_LOW_NIBBLE(codes[j / 2]);
+					dist += distData[j * clusterNum + clusterIdx];
+				}
+				distOut[i] = dist;
+			}
+		}
+		return;
+	}
+	
+#ifdef __AVX2__
+	if (useQuantized && neighborCount >= 16)
+	{
+		/*
+		 * AVX2 optimized batch computation
+		 * Process 16 neighbors simultaneously using shuffle instructions
+		 * 
+		 * The neighborCodes should be in interleaved format:
+		 * [byte0 of all 16 neighbors][byte1 of all 16 neighbors]...
+		 */
+		float qmin = distTable->qmin;
+		float qscale = distTable->qscale;
+		uint8 *distData = PQ_DIST_TABLE_UINT8_PTR(distTable);
+		
+		/* Number of blocks of 16 neighbors */
+		int numBlocks = neighborCount / 16;
+		
+		for (int block = 0; block < numBlocks; block++)
+		{
+			__m256i sum = _mm256_setzero_si256();
+			__m256i low_mask = _mm256_set1_epi8(0x0F);
+			
+			uint8 *blockCodes = neighborCodes + block * 16 * pqCodeBytes;
+			
+			/* Process 2 subvectors per iteration (one byte of codes) */
+			for (j = 0; j < subvectorNum; j += 2)
+			{
+				/* Load distance tables for 2 consecutive subvectors (32 bytes each) */
+				__m256i table0 = _mm256_loadu_si256((__m256i*)&distData[j * 16]);
+				__m256i table1 = _mm256_loadu_si256((__m256i*)&distData[(j + 1) * 16]);
+				
+				/* Load 16 bytes of codes (one byte from each neighbor) */
+				__m128i codes128 = _mm_loadu_si128((__m128i*)(blockCodes + (j / 2) * 16));
+				
+				/* Extract high and low nibbles */
+				__m128i codes_lo = _mm_and_si128(codes128, _mm256_castsi256_si128(low_mask));
+				__m128i codes_hi = _mm_and_si128(_mm_srli_epi16(codes128, 4), 
+												 _mm256_castsi256_si128(low_mask));
+				
+				/* Lookup distances using shuffle (16-way parallel) */
+				__m128i dist0 = _mm_shuffle_epi8(_mm256_castsi256_si128(table0), codes_hi);
+				__m128i dist1 = _mm_shuffle_epi8(_mm256_castsi256_si128(table1), codes_lo);
+				
+				/* Accumulate */
+				__m128i pair_sum = _mm_add_epi8(dist0, dist1);
+				sum = _mm256_add_epi16(sum, _mm256_cvtepu8_epi16(pair_sum));
+			}
+			
+			/* Extract 16 results and convert to float */
+			int16_t results[16];
+			_mm256_storeu_si256((__m256i*)results, sum);
+			
+			for (i = 0; i < 16 && (block * 16 + i) < neighborCount; i++)
+			{
+				distOut[block * 16 + i] = qmin * subvectorNum + (float)results[i] * qscale;
+			}
+		}
+		
+		/* Handle remaining neighbors with scalar fallback */
+		int remaining = neighborCount % 16;
+		if (remaining > 0)
+		{
+			int startIdx = numBlocks * 16;
+			for (i = startIdx; i < neighborCount; i++)
+			{
+				float dist = 0.0f;
+				uint8 *codes = neighborCodes + i * pqCodeBytes;
+				for (j = 0; j < subvectorNum; j++)
+				{
+					int clusterIdx = (j % 2 == 0) ? 
+						PQ_GET_HIGH_NIBBLE(codes[j / 2]) :
+						PQ_GET_LOW_NIBBLE(codes[j / 2]);
+					dist += (float)distData[j * clusterNum + clusterIdx];
+				}
+				distOut[i] = qmin * subvectorNum + dist * qscale;
+			}
+		}
+		return;
+	}
+#endif
+	
+	/* Scalar fallback for non-AVX2 or non-quantized */
+	for (i = 0; i < neighborCount; i++)
+	{
+		float dist = 0.0f;
+		uint8 *codes = neighborCodes + i * pqCodeBytes;
+		
+		if (useQuantized)
+		{
+			float qmin = distTable->qmin;
+			float qscale = distTable->qscale;
+			uint8 *distData = PQ_DIST_TABLE_UINT8_PTR(distTable);
+			
+			for (j = 0; j < subvectorNum; j++)
+			{
+				int clusterIdx = (j % 2 == 0) ? 
+					PQ_GET_HIGH_NIBBLE(codes[j / 2]) :
+					PQ_GET_LOW_NIBBLE(codes[j / 2]);
+				dist += (float)distData[j * clusterNum + clusterIdx];
+			}
+			distOut[i] = qmin * subvectorNum + dist * qscale;
+		}
+		else
+		{
+			float *distData = PQ_DIST_TABLE_FLOAT_PTR(distTable);
+			for (j = 0; j < subvectorNum; j++)
+			{
+				int clusterIdx = (j % 2 == 0) ? 
+					PQ_GET_HIGH_NIBBLE(codes[j / 2]) :
+					PQ_GET_LOW_NIBBLE(codes[j / 2]);
+				dist += distData[j * clusterNum + clusterIdx];
+			}
+			distOut[i] = dist;
+		}
+	}
+}
+
+/*
  * Generate SDC (Symmetric Distance Computation) table
  * Precomputes distances between all pairs of cluster centroids
  * Then quantizes to uint8 using scalar quantization
