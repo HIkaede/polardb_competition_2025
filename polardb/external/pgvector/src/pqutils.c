@@ -1262,3 +1262,91 @@ PQLoadCodebook(Relation index)
 	
 	return result;
 }
+
+/*
+ * Save SDC table to index pages
+ */
+BlockNumber
+PQSaveSDCTable(Relation index, PQSDCTable *sdcTable, bool building)
+{
+	Buffer		buf;
+	Page		page;
+	GenericXLogState *state;
+	Size		sdcTableSize = VARSIZE(sdcTable);
+	BlockNumber blkno;
+	
+	/* For now, we assume SDC table fits in one page */
+	/* TODO: handle larger SDC tables spanning multiple pages */
+	if (sdcTableSize > BLCKSZ - MAXALIGN(SizeOfPageHeaderData) - sizeof(ItemIdData))
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("PQ SDC table too large to store in single page")));
+	
+	/* Extend index to add SDC table page */
+	buf = ReadBuffer(index, P_NEW);
+	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+	
+	if (building)
+	{
+		state = NULL;
+		page = BufferGetPage(buf);
+	}
+	else
+	{
+		state = GenericXLogStart(index);
+		page = GenericXLogRegisterBuffer(state, buf, GENERIC_XLOG_FULL_IMAGE);
+	}
+	
+	PageInit(page, BufferGetPageSize(buf), 0);
+	
+	/* Store SDC table as a single item */
+	if (PageAddItem(page, (Item) sdcTable, sdcTableSize, FirstOffsetNumber, false, false) == InvalidOffsetNumber)
+		elog(ERROR, "failed to add PQ SDC table to page");
+	
+	if (building)
+		MarkBufferDirty(buf);
+	else
+		GenericXLogFinish(state);
+
+	blkno = BufferGetBlockNumber(buf);
+	UnlockReleaseBuffer(buf);
+
+	return blkno;
+}
+
+/*
+ * Load SDC table from index
+ */
+PQSDCTable *
+PQLoadSDCTable(Relation index, BlockNumber blkno)
+{
+	Buffer		buf;
+	Page		page;
+	ItemId		itemId;
+	PQSDCTable *sdcTable;
+	PQSDCTable *result;
+	
+	if (!BlockNumberIsValid(blkno))
+		return NULL;  /* No SDC table stored */
+	
+	buf = ReadBuffer(index, blkno);
+	LockBuffer(buf, BUFFER_LOCK_SHARE);
+	page = BufferGetPage(buf);
+	
+	if (PageGetMaxOffsetNumber(page) < FirstOffsetNumber)
+	{
+		UnlockReleaseBuffer(buf);
+		return NULL;
+	}
+	
+	itemId = PageGetItemId(page, FirstOffsetNumber);
+	sdcTable = (PQSDCTable *) PageGetItem(page, itemId);
+	
+	/* Copy to palloc'd memory */
+	result = (PQSDCTable *) palloc(VARSIZE(sdcTable));
+	memcpy(result, sdcTable, VARSIZE(sdcTable));
+	
+	UnlockReleaseBuffer(buf);
+	
+	return result;
+}

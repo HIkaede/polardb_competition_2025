@@ -203,6 +203,7 @@ HnswInitSupport(HnswSupport * support, Relation index)
 	/* Enable PQ only when explicitly requested */
 	support->is_pq = (support->quantMode == HNSW_QUANT_PQ);
 	support->pqCodebook = NULL;
+	support->pqSdcTable = NULL;
 
 	/* Track whether the indexed type is HalfVector for quantized paths */
 	support->is_halfvec = (typeInfo->normalize == halfvec_l2_normalize);
@@ -549,13 +550,26 @@ HnswSetElementTuple(char *base, HnswElementTuple etup, HnswElement element)
 
 /*
  * Set neighbor tuple
+ * If pqCodeBytes > 0, stores PQ codes inline with neighbor TIDs
  */
 void
 HnswSetNeighborTuple(char *base, HnswNeighborTuple ntup, HnswElement e, int m)
 {
+	HnswSetNeighborTuplePQ(base, ntup, e, m, 0);
+}
+
+/*
+ * Set neighbor tuple with optional inline PQ codes
+ * pqCodeBytes: number of PQ code bytes per neighbor (0 = no PQ codes)
+ */
+void
+HnswSetNeighborTuplePQ(char *base, HnswNeighborTuple ntup, HnswElement e, int m, int pqCodeBytes)
+{
 	int			idx = 0;
 
 	ntup->type = HNSW_NEIGHBOR_TUPLE_TYPE;
+	ntup->pqCodeBytes = pqCodeBytes;
+	memset(ntup->reserved, 0, sizeof(ntup->reserved));
 
 	for (int lc = e->level; lc >= 0; lc--)
 	{
@@ -564,7 +578,13 @@ HnswSetNeighborTuple(char *base, HnswNeighborTuple ntup, HnswElement e, int m)
 
 		for (int i = 0; i < lm; i++)
 		{
-			ItemPointer indextid = &ntup->indextids[idx++];
+			ItemPointer indextid;
+			
+			/* Get pointer to TID slot (layout depends on pqCodeBytes) */
+			if (pqCodeBytes > 0)
+				indextid = HnswNeighborGetTid(ntup, idx);
+			else
+				indextid = &ntup->indextids[idx];
 
 			if (i < neighbors->length)
 			{
@@ -572,9 +592,44 @@ HnswSetNeighborTuple(char *base, HnswNeighborTuple ntup, HnswElement e, int m)
 				HnswElement hce = HnswPtrAccess(base, hc->element);
 
 				ItemPointerSet(indextid, hce->blkno, hce->offno);
+				
+				/* Store PQ codes inline if PQ mode is enabled */
+				if (pqCodeBytes > 0)
+				{
+					uint8 *pqCodes = HnswNeighborGetPQCodes(ntup, idx);
+					Pointer valuePtr = HnswPtrAccess(base, hce->value);
+					
+					if (valuePtr != NULL)
+					{
+						/* Check if value is PQ encoded */
+						Vector *vec = (Vector *) valuePtr;
+						if (vec->unused == PQ_ENCODING_STANDARD || vec->unused == PQ_ENCODING_SHUFFLE)
+						{
+							VectorPQ *pqVec = (VectorPQ *) valuePtr;
+							memcpy(pqCodes, pqVec->codes, pqCodeBytes);
+						}
+						else
+						{
+							memset(pqCodes, 0, pqCodeBytes);
+						}
+					}
+					else
+					{
+						memset(pqCodes, 0, pqCodeBytes);
+					}
+				}
 			}
 			else
+			{
 				ItemPointerSetInvalid(indextid);
+				if (pqCodeBytes > 0)
+				{
+					uint8 *pqCodes = HnswNeighborGetPQCodes(ntup, idx);
+					memset(pqCodes, 0, pqCodeBytes);
+				}
+			}
+			
+			idx++;
 		}
 	}
 
@@ -619,6 +674,7 @@ HnswLoadElementFromTuple(HnswElement element, HnswElementTuple etup, bool loadHe
 /*
  * Calculate the distance between values
  * Now supports PQ ADC when pq_dist is provided
+ * Also supports PQ SDC when pqSdcTable is available
  */
 static inline double
 HnswGetDistance(Datum a, Datum b, HnswSupport * support, PQDistTable *pq_dist)
@@ -645,10 +701,17 @@ HnswGetDistance(Datum a, Datum b, HnswSupport * support, PQDistTable *pq_dist)
 				return (double) PQL2SquaredDistance(pqB, pq_dist);
 			}
 			
-			/* Fallback: both PQ encoded, use SDC */
+			/* Check if A is also PQ encoded */
 			VectorPQ *pqA = (VectorPQ *) DatumGetPointer(a);
 			if (PQ_GET_ENCODING(pqA) == PQ_ENCODING_STANDARD || PQ_GET_ENCODING(pqA) == PQ_ENCODING_SHUFFLE)
 			{
+				/* Use SDC table if available for fast symmetric distance */
+				if (support->pqSdcTable != NULL)
+				{
+					return (double) PQSDCDistance(pqA, pqB, support->pqSdcTable);
+				}
+				
+				/* Fallback: compute distance via codebook centroids */
 				return (double) PQL2SquaredDistancePQ(pqA, pqB, support->pqCodebook);
 			}
 		}
@@ -1003,6 +1066,7 @@ HnswLoadUnvisitedFromMemory(char *base, HnswElement element, HnswUnvisited * unv
 
 /*
  * Load neighbor index TIDs
+ * Handles both standard and PQ-enabled neighbor tuples
  */
 bool
 HnswLoadNeighborTids(HnswElement element, ItemPointerData *indextids, Relation index, int m, int lm, int lc)
@@ -1028,12 +1092,88 @@ HnswLoadNeighborTids(HnswElement element, ItemPointerData *indextids, Relation i
 		return false;
 	}
 
-	/* Copy to minimize lock time */
+	/* Copy TIDs to output buffer, handling PQ-enabled layout */
 	start = (element->level - lc) * m;
-	memcpy(indextids, ntup->indextids + start, lm * sizeof(ItemPointerData));
+	
+	if (ntup->pqCodeBytes > 0)
+	{
+		/* PQ-enabled layout: TIDs are interleaved with PQ codes */
+		for (int i = 0; i < lm; i++)
+		{
+			ItemPointer tid = HnswNeighborGetTid(ntup, start + i);
+			memcpy(&indextids[i], tid, sizeof(ItemPointerData));
+		}
+	}
+	else
+	{
+		/* Standard layout: TIDs are contiguous */
+		memcpy(indextids, ntup->indextids + start, lm * sizeof(ItemPointerData));
+	}
 
 	UnlockReleaseBuffer(buf);
 	return true;
+}
+
+/*
+ * Load neighbor index TIDs with inline PQ codes
+ * Returns the pqCodeBytes (0 if no inline PQ codes available)
+ */
+int
+HnswLoadNeighborTidsWithPQ(HnswElement element, ItemPointerData *indextids, 
+						   uint8 *pqCodesOut, int pqCodeBufSize,
+						   Relation index, int m, int lm, int lc)
+{
+	Buffer		buf;
+	Page		page;
+	HnswNeighborTuple ntup;
+	int			start;
+	int			pqCodeBytes;
+
+	buf = ReadBuffer(index, element->neighborPage);
+	LockBuffer(buf, BUFFER_LOCK_SHARE);
+	page = BufferGetPage(buf);
+
+	ntup = (HnswNeighborTuple) PageGetItem(page, PageGetItemId(page, element->neighborOffno));
+
+	/* Validate neighbor tuple */
+	if (ntup->version != element->version || ntup->count != (element->level + 2) * m)
+	{
+		UnlockReleaseBuffer(buf);
+		return -1;  /* Invalid tuple */
+	}
+
+	pqCodeBytes = ntup->pqCodeBytes;
+	start = (element->level - lc) * m;
+	
+	if (pqCodeBytes > 0 && pqCodesOut != NULL && pqCodeBufSize >= lm * pqCodeBytes)
+	{
+		/* Load both TIDs and PQ codes */
+		for (int i = 0; i < lm; i++)
+		{
+			ItemPointer tid = HnswNeighborGetTid(ntup, start + i);
+			memcpy(&indextids[i], tid, sizeof(ItemPointerData));
+			
+			uint8 *pqCodes = HnswNeighborGetPQCodes(ntup, start + i);
+			memcpy(&pqCodesOut[i * pqCodeBytes], pqCodes, pqCodeBytes);
+		}
+	}
+	else if (pqCodeBytes > 0)
+	{
+		/* PQ layout but no buffer - just load TIDs */
+		for (int i = 0; i < lm; i++)
+		{
+			ItemPointer tid = HnswNeighborGetTid(ntup, start + i);
+			memcpy(&indextids[i], tid, sizeof(ItemPointerData));
+		}
+	}
+	else
+	{
+		/* Standard layout */
+		memcpy(indextids, ntup->indextids + start, lm * sizeof(ItemPointerData));
+	}
+
+	UnlockReleaseBuffer(buf);
+	return pqCodeBytes;
 }
 
 /*
@@ -1724,6 +1864,65 @@ HnswUpdateMetaPageCodebook(Relation index, BlockNumber codebookBlkno, bool build
 		GenericXLogFinish(state);
 	
 	UnlockReleaseBuffer(buf);
+}
+
+/*
+ * Update the metapage SDC table block number
+ */
+void
+HnswUpdateMetaPageSdcTable(Relation index, BlockNumber sdcTableBlkno, bool building)
+{
+	Buffer		buf;
+	Page		page;
+	GenericXLogState *state;
+	HnswMetaPage metap;
+
+	buf = ReadBufferExtended(index, MAIN_FORKNUM, HNSW_METAPAGE_BLKNO, RBM_NORMAL, NULL);
+	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+	
+	if (building)
+	{
+		state = NULL;
+		page = BufferGetPage(buf);
+	}
+	else
+	{
+		state = GenericXLogStart(index);
+		page = GenericXLogRegisterBuffer(state, buf, 0);
+	}
+
+	metap = HnswPageGetMeta(page);
+	metap->sdcTableBlkno = sdcTableBlkno;
+
+	if (building)
+		MarkBufferDirty(buf);
+	else
+		GenericXLogFinish(state);
+	
+	UnlockReleaseBuffer(buf);
+}
+
+/*
+ * Get the SDC table block number from metapage
+ */
+BlockNumber
+HnswGetSdcTableBlkno(Relation index)
+{
+	Buffer		buf;
+	Page		page;
+	HnswMetaPage metap;
+	BlockNumber blkno;
+
+	buf = ReadBuffer(index, HNSW_METAPAGE_BLKNO);
+	LockBuffer(buf, BUFFER_LOCK_SHARE);
+	page = BufferGetPage(buf);
+	metap = HnswPageGetMeta(page);
+
+	blkno = metap->sdcTableBlkno;
+
+	UnlockReleaseBuffer(buf);
+
+	return blkno;
 }
 
 FUNCTION_PREFIX PG_FUNCTION_INFO_V1(hnsw_bit_support);

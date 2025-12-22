@@ -101,6 +101,7 @@ CreateMetaPage(HnswBuildState * buildstate)
 	metap->entryLevel = -1;
 	metap->insertPage = InvalidBlockNumber;
 	metap->codebookBlkno = InvalidBlockNumber;
+	metap->sdcTableBlkno = InvalidBlockNumber;
 	((PageHeader) page)->pd_lower =
 		((char *) metap + sizeof(HnswMetaPageData)) - (char *) page;
 
@@ -260,7 +261,19 @@ WriteNeighborTuples(HnswBuildState * buildstate)
 		HnswElement element = HnswPtrAccess(base, iter);
 		Buffer		buf;
 		Page		page;
-		Size		ntupSize = HNSW_NEIGHBOR_TUPLE_SIZE(element->level, m);
+		Size		ntupSize;
+		int			pqCodeBytes = 0;
+		
+		/* Calculate neighbor tuple size based on PQ mode */
+		if (buildstate->pqCodebookReady && buildstate->support.pqCodebook != NULL)
+		{
+			pqCodeBytes = VECTOR_PQ_CODE_BYTES(buildstate->support.pqCodebook->subvectorNum);
+			ntupSize = HNSW_NEIGHBOR_TUPLE_PQ_SIZE(element->level, m, pqCodeBytes);
+		}
+		else
+		{
+			ntupSize = HNSW_NEIGHBOR_TUPLE_SIZE(element->level, m);
+		}
 
 		/* Update iterator */
 		iter = element->next;
@@ -276,7 +289,8 @@ WriteNeighborTuples(HnswBuildState * buildstate)
 		LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
 		page = BufferGetPage(buf);
 
-		HnswSetNeighborTuple(base, ntup, element, m);
+		/* Use PQ version if PQ mode is enabled */
+		HnswSetNeighborTuplePQ(base, ntup, element, m, pqCodeBytes);
 
 		if (!PageIndexTupleOverwrite(page, element->neighborOffno, (Item) ntup, ntupSize))
 			elog(ERROR, "failed to add index item to \"%s\"", RelationGetRelationName(index));
@@ -558,6 +572,8 @@ PQBuildCodebook(HnswBuildState *buildstate)
 	
 	/* Store in support structure */
 	buildstate->support.pqCodebook = codebook;
+	buildstate->support.pqSdcTable = sdcTable;  /* Store SDC table for build-time distance */
+	buildstate->pqSdcTable = sdcTable;
 	buildstate->pqQmin = sdcTable->qmin;
 	buildstate->pqQmax = sdcTable->qmax;
 	
@@ -1326,11 +1342,21 @@ BuildIndex(Relation heap, Relation index, IndexInfo *indexInfo,
 	if (buildstate->support.is_pq && buildstate->pqCodebookReady)
 	{
 		BlockNumber codebookBlkno;
+		BlockNumber sdcTableBlkno;
 
 		ereport(NOTICE,
 				(errmsg("saving PQ codebook to index")));
 		codebookBlkno = PQSaveCodebook(index, buildstate->support.pqCodebook, true);
 		HnswUpdateMetaPageCodebook(index, codebookBlkno, true);
+
+		/* Save SDC table for search-time SDC distance computation */
+		if (buildstate->pqSdcTable != NULL)
+		{
+			ereport(NOTICE,
+					(errmsg("saving PQ SDC table to index")));
+			sdcTableBlkno = PQSaveSDCTable(index, buildstate->pqSdcTable, true);
+			HnswUpdateMetaPageSdcTable(index, sdcTableBlkno, true);
+		}
 	}
 
 	if (RelationNeedsWAL(index) || forkNum == INIT_FORKNUM)

@@ -223,6 +223,12 @@ hnswbeginscan(Relation index, int nkeys, int norderbys)
 			/* Codebook not found, disable PQ mode for this scan */
 			so->support.is_pq = false;
 		}
+		else
+		{
+			/* Also load SDC table if available */
+			BlockNumber sdcBlkno = HnswGetSdcTableBlkno(index);
+			so->support.pqSdcTable = PQLoadSDCTable(index, sdcBlkno);
+		}
 	}
 
 	/*

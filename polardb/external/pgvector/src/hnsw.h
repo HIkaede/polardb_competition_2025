@@ -70,6 +70,9 @@
 #define HNSW_ELEMENT_TUPLE_SIZE(size)	MAXALIGN(offsetof(HnswElementTupleData, data) + (size))
 #define HNSW_NEIGHBOR_TUPLE_SIZE(level, m)	MAXALIGN(offsetof(HnswNeighborTupleData, indextids) + ((level) + 2) * (m) * sizeof(ItemPointerData))
 
+/* Neighbor tuple size with inline PQ codes: includes TIDs + PQ codes for each neighbor */
+#define HNSW_NEIGHBOR_TUPLE_PQ_SIZE(level, m, pqCodeBytes)	MAXALIGN(offsetof(HnswNeighborTupleData, indextids) + ((level) + 2) * (m) * (sizeof(ItemPointerData) + (pqCodeBytes)))
+
 #define HNSW_NEIGHBOR_ARRAY_SIZE(lm)	(offsetof(HnswNeighborArray, items) + sizeof(HnswCandidate) * (lm))
 
 #define HnswPageGetOpaque(page)	((HnswPageOpaque) PageGetSpecialPointer(page))
@@ -293,6 +296,7 @@ typedef struct HnswSupport
 	HnswQuantMode quantMode;
 	bool		pq_rerank;
 	PQCodebook *pqCodebook;
+	PQSDCTable *pqSdcTable;		/* Precomputed SDC table for symmetric distance */
 }			HnswSupport;
 
 typedef struct HnswQuery
@@ -344,6 +348,7 @@ typedef struct HnswBuildState
 	int			pqSampleCount;		/* Number of samples collected */
 	int			pqSampleMax;		/* Maximum samples to collect */
 	bool		pqCodebookReady;	/* Codebook has been generated */
+	PQSDCTable *pqSdcTable;			/* SDC table for build-time distance computation */
 	float		pqQmin;				/* SDC distance table min value */
 	float		pqQmax;				/* SDC distance table range */
 }			HnswBuildState;
@@ -360,6 +365,7 @@ typedef struct HnswMetaPageData
 	int16		entryLevel;
 	BlockNumber insertPage;
 	BlockNumber codebookBlkno;
+	BlockNumber sdcTableBlkno;		/* Block number of SDC table page */
 }			HnswMetaPageData;
 
 typedef HnswMetaPageData * HnswMetaPage;
@@ -392,10 +398,24 @@ typedef struct HnswNeighborTupleData
 	uint8		type;
 	uint8		version;
 	uint16		count;
+	uint8		pqCodeBytes;	/* PQ code bytes per neighbor (0 = no inline PQ) */
+	uint8		reserved[3];	/* Reserved for alignment */
+	/* Data layout when pqCodeBytes > 0:
+	 * For each neighbor: ItemPointerData (6 bytes) + pqCodeBytes of PQ codes
+	 * Access: indextids[i * stride] where stride = (sizeof(ItemPointerData) + pqCodeBytes) / sizeof(ItemPointerData)
+	 */
 	ItemPointerData indextids[FLEXIBLE_ARRAY_MEMBER];
 }			HnswNeighborTupleData;
 
 typedef HnswNeighborTupleData * HnswNeighborTuple;
+
+/* Get pointer to PQ codes for neighbor at index i in PQ-enabled neighbor tuple */
+#define HnswNeighborGetPQCodes(ntup, i) \
+	((uint8 *)((ntup)->indextids) + (i) * (sizeof(ItemPointerData) + (ntup)->pqCodeBytes) + sizeof(ItemPointerData))
+
+/* Get pointer to indextid for neighbor at index i in PQ-enabled neighbor tuple */
+#define HnswNeighborGetTid(ntup, i) \
+	((ItemPointerData *)((uint8 *)((ntup)->indextids) + (i) * (sizeof(ItemPointerData) + (ntup)->pqCodeBytes)))
 
 typedef union
 {
@@ -480,7 +500,10 @@ HnswSearchCandidate *HnswEntryCandidate(char *base, HnswElement em, HnswQuery * 
 void		HnswUpdateMetaPage(Relation index, int updateEntry, HnswElement entryPoint, BlockNumber insertPage, ForkNumber forkNum, bool building);
 void		HnswUpdateMetaPageCodebook(Relation index, BlockNumber codebookBlkno, bool building);
 BlockNumber HnswGetCodebookBlkno(Relation index);
+void		HnswUpdateMetaPageSdcTable(Relation index, BlockNumber sdcTableBlkno, bool building);
+BlockNumber HnswGetSdcTableBlkno(Relation index);
 void		HnswSetNeighborTuple(char *base, HnswNeighborTuple ntup, HnswElement e, int m);
+void		HnswSetNeighborTuplePQ(char *base, HnswNeighborTuple ntup, HnswElement e, int m, int pqCodeBytes);
 void		HnswAddHeapTid(HnswElement element, ItemPointer heaptid);
 HnswNeighborArray *HnswInitNeighborArray(int lm, HnswAllocator * allocator);
 void		HnswInitNeighbors(char *base, HnswElement element, int m, HnswAllocator * alloc);
@@ -492,6 +515,7 @@ bool		HnswFormIndexValue(Datum *out, Datum *values, bool *isnull, const HnswType
 void		HnswSetElementTuple(char *base, HnswElementTuple etup, HnswElement element);
 void		HnswUpdateConnection(char *base, HnswNeighborArray * neighbors, HnswElement newElement, float distance, int lm, int *updateIdx, Relation index, HnswSupport * support);
 bool		HnswLoadNeighborTids(HnswElement element, ItemPointerData *indextids, Relation index, int m, int lm, int lc);
+int			HnswLoadNeighborTidsWithPQ(HnswElement element, ItemPointerData *indextids, uint8 *pqCodesOut, int pqCodeBufSize, Relation index, int m, int lm, int lc);
 void		HnswInitLockTranche(void);
 const		HnswTypeInfo *HnswGetTypeInfo(Relation index);
 PGDLLEXPORT void HnswParallelBuildMain(dsm_segment *seg, shm_toc *toc);

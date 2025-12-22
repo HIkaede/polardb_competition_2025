@@ -25,6 +25,10 @@
 #define PQ_KMEANS_ITERATIONS		12		/* K-means iteration count */
 #define PQ_SAMPLE_NUM				100000	/* Sample size for k-means */
 
+/* Calculate number of bytes needed to store PQ codes */
+/* Each subvector uses 4 bits (for 16 clusters), so 2 subvectors per byte */
+#define VECTOR_PQ_CODE_BYTES(subvectorNum)	(((subvectorNum) + 1) / 2)
+
 /* PQ SIMD Batch Size - controls index reordering for shuffle instructions */
 #ifdef __AVX2__
 #define PQ_BATCH					2		/* AVX2: process 2 subvectors per shuffle */
@@ -185,6 +189,8 @@ extern float PQSDCDistance(VectorPQ *a, VectorPQ *b, PQSDCTable *sdcTable);
 
 /* SDC Table functions */
 extern PQSDCTable *PQGenerateSDCTable(PQCodebook *codebook);
+extern BlockNumber PQSaveSDCTable(Relation index, PQSDCTable *sdcTable, bool building);
+extern PQSDCTable *PQLoadSDCTable(Relation index, BlockNumber blkno);
 
 /* Rerank functions */
 extern float PQRerankL2Distance(VectorPQ *pq, Vector *originalQuery, 
