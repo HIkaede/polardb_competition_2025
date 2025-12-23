@@ -8,6 +8,7 @@
 #include "storage/bufmgr.h"
 #include "utils/memutils.h"
 #include "utils/hsearch.h"
+#include "fmgr.h"
 
 #ifdef HNSW_SIMD_X86
 #include <cpuid.h>
@@ -122,9 +123,15 @@ UnitHeapIncrement(UnitHeap *heap, int vertexId, int delta)
 {
 	UnitHeapNode *node = &heap->nodes[vertexId];
 	int			oldScore = node->score;
-	int			newScore = oldScore + delta;
+	int			newScore;
 	int			oldBucket = node->bucketIdx;
 	int			newBucket;
+
+	/* Check if node was already removed from heap */
+	if (oldBucket < 0)
+		return;
+
+	newScore = oldScore + delta;
 
 	/* Sanity check */
 	if (newScore > heap->maxScore)
@@ -169,9 +176,15 @@ UnitHeapDecrement(UnitHeap *heap, int vertexId, int delta)
 {
 	UnitHeapNode *node = &heap->nodes[vertexId];
 	int			oldScore = node->score;
-	int			newScore = oldScore - delta;
+	int			newScore;
 	int			oldBucket = node->bucketIdx;
 	int			newBucket;
+
+	/* Check if node was already removed from heap */
+	if (oldBucket < 0)
+		return;
+
+	newScore = oldScore - delta;
 
 	/* Sanity check */
 	if (newScore < 0)
@@ -325,6 +338,8 @@ FreeGorderContext(GorderContext *ctx)
 			{
 				if (ctx->vertices[i].outNeighbors)
 					pfree(ctx->vertices[i].outNeighbors);
+				if (ctx->vertices[i].outDistances)
+					pfree(ctx->vertices[i].outDistances);
 				if (ctx->vertices[i].inNeighbors)
 					pfree(ctx->vertices[i].inNeighbors);
 			}
@@ -379,15 +394,18 @@ ExtractGraphStructure(GorderContext *ctx)
 		if (v->outDegree > 0)
 		{
 			v->outNeighbors = (int *) palloc(sizeof(int) * v->outDegree);
+			v->outDistances = (float *) palloc(sizeof(float) * v->outDegree);
 			/* Store neighbor indices - we'll resolve them in second pass */
 			for (i = 0; i < v->outDegree; i++)
 			{
 				v->outNeighbors[i] = -1;	/* Placeholder */
+				v->outDistances[i] = 0.0f;
 			}
 		}
 		else
 		{
 			v->outNeighbors = NULL;
+			v->outDistances = NULL;
 		}
 
 		idx++;
@@ -425,8 +443,7 @@ ExtractGraphStructure(GorderContext *ctx)
 		}
 
 		/* Second pass: Resolve neighbor indices using O(1) hash lookup */
-		/* Parallelize: Each vertex processes its neighbors independently */
-		#pragma omp parallel for schedule(dynamic, 64) private(j) num_threads(72)
+		/* NOTE: NOT parallelized - hash_search is NOT thread-safe */
 		for (i = 0; i < ctx->numVertices; i++)
 		{
 			GorderVertex *v = &ctx->vertices[i];
@@ -443,8 +460,8 @@ ExtractGraphStructure(GorderContext *ctx)
 				if (entry != NULL)
 				{
 					v->outNeighbors[j] = entry->idx;
-					/* Atomic increment for thread-safe in-degree counting */
-					#pragma omp atomic
+					/* Store distance for RNG pruning */
+					v->outDistances[j] = neighbor->distance;
 					inDegrees[entry->idx]++;
 				}
 			}
@@ -496,6 +513,153 @@ ExtractGraphStructure(GorderContext *ctx)
 	pfree(inNeighborCounts);
 
 	elog(DEBUG1, "Gorder: Graph extraction complete");
+}
+
+/*
+ * ApplyRNGPruning - Apply Relative Neighborhood Graph pruning to graph
+ *
+ * For each edge (u, v) with distance d_uv, check if there exists a 
+ * witness node w such that:
+ *   d(u, w) < d_uv AND d(w, v) < d_uv
+ *
+ * If such a witness exists, the edge is redundant and can be pruned.
+ * This preserves the RNG property: only edges without a "shortcut" remain.
+ *
+ * After pruning, we rebuild the in-neighbor arrays to reflect the changes.
+ */
+void
+ApplyRNGPruning(GorderContext *ctx)
+{
+	HnswBuildState *buildstate = ctx->buildstate;
+	char	   *base = buildstate->hnswarea;
+	HnswSupport *support = &buildstate->support;
+	int			totalPruned = 0;
+	int			i, j, k;
+	int		   *newInDegrees;
+	int		  **newInNeighborLists;
+	int		   *newInNeighborCounts;
+
+	elog(DEBUG1, "Gorder: Applying RNG pruning to graph");
+
+	/* NOTE: This loop is NOT parallelized because FunctionCall2Coll is not thread-safe */
+	for (i = 0; i < ctx->numVertices; i++)
+	{
+		GorderVertex *u = &ctx->vertices[i];
+
+		/* For each neighbor v of u */
+		for (j = 0; j < u->outDegree; j++)
+		{
+			int vIdx = u->outNeighbors[j];
+			float d_uv;
+			bool hasWitness = false;
+
+			if (vIdx < 0)
+				continue;  /* Already pruned or invalid */
+
+			d_uv = u->outDistances[j];
+
+			/* Check all other neighbors w of u as potential witnesses */
+			for (k = 0; k < u->outDegree; k++)
+			{
+				int wIdx = u->outNeighbors[k];
+				float d_uw, d_wv;
+				GorderVertex *w;
+				Datum wValue, vValue;
+
+				if (k == j || wIdx < 0)
+					continue;
+
+				d_uw = u->outDistances[k];
+
+				/* First check: d(u,w) < d(u,v) */
+				if (d_uw >= d_uv)
+					continue;
+
+				/* Now compute d(w,v) using the distance function */
+				w = &ctx->vertices[wIdx];
+				wValue = HnswGetValue(base, w->element);
+				vValue = HnswGetValue(base, ctx->vertices[vIdx].element);
+
+				d_wv = DatumGetFloat8(FunctionCall2Coll(support->procinfo,
+														support->collation,
+														wValue, vValue));
+
+				/* Second check: d(w,v) < d(u,v) */
+				if (d_wv < d_uv)
+				{
+					hasWitness = true;
+					break;
+				}
+			}
+
+			/* If witness found, prune this edge */
+			if (hasWitness)
+			{
+				u->outNeighbors[j] = -1;
+				totalPruned++;
+			}
+		}
+	}
+
+	elog(DEBUG1, "Gorder: RNG pruning removed %d edges", totalPruned);
+
+	/* Rebuild in-neighbor arrays after pruning */
+	newInDegrees = (int *) palloc0(sizeof(int) * ctx->numVertices);
+	newInNeighborLists = (int **) palloc0(sizeof(int *) * ctx->numVertices);
+	newInNeighborCounts = (int *) palloc0(sizeof(int) * ctx->numVertices);
+
+	/* First pass: count new in-degrees */
+	for (i = 0; i < ctx->numVertices; i++)
+	{
+		GorderVertex *v = &ctx->vertices[i];
+		for (j = 0; j < v->outDegree; j++)
+		{
+			int neighborIdx = v->outNeighbors[j];
+			if (neighborIdx >= 0)
+				newInDegrees[neighborIdx]++;
+		}
+	}
+
+	/* Allocate new in-neighbor arrays */
+	for (i = 0; i < ctx->numVertices; i++)
+	{
+		/* Free old in-neighbor array */
+		if (ctx->vertices[i].inNeighbors)
+			pfree(ctx->vertices[i].inNeighbors);
+
+		if (newInDegrees[i] > 0)
+			newInNeighborLists[i] = (int *) palloc(sizeof(int) * newInDegrees[i]);
+		else
+			newInNeighborLists[i] = NULL;
+	}
+
+	/* Second pass: fill new in-neighbor arrays */
+	for (i = 0; i < ctx->numVertices; i++)
+	{
+		GorderVertex *v = &ctx->vertices[i];
+		for (j = 0; j < v->outDegree; j++)
+		{
+			int neighborIdx = v->outNeighbors[j];
+			if (neighborIdx >= 0)
+			{
+				int pos = newInNeighborCounts[neighborIdx]++;
+				newInNeighborLists[neighborIdx][pos] = i;
+			}
+		}
+	}
+
+	/* Update vertices with new in-neighbor data */
+	for (i = 0; i < ctx->numVertices; i++)
+	{
+		ctx->vertices[i].inDegree = newInDegrees[i];
+		ctx->vertices[i].inNeighbors = newInNeighborLists[i];
+	}
+
+	pfree(newInDegrees);
+	pfree(newInNeighborLists);
+	pfree(newInNeighborCounts);
+
+	elog(DEBUG1, "Gorder: In-neighbor arrays rebuilt after RNG pruning");
 }
 
 /*
@@ -1067,6 +1231,9 @@ HnswGorderReorder(HnswBuildState *buildstate)
 	PG_TRY();
 	{
 		ExtractGraphStructure(ctx);
+
+		/* Apply RNG pruning to remove redundant edges before Gorder */
+		ApplyRNGPruning(ctx);
 
 		/* Compute Gorder ordering */
 		ComputeGorderOrdering(ctx);

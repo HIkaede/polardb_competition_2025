@@ -76,6 +76,7 @@ typedef struct GorderVertex
 {
 	HnswElement element;             /* Original HNSW element */
 	int *outNeighbors;               /* Array of out-neighbor indices */
+	float *outDistances;             /* Array of distances to out-neighbors (for RNG pruning) */
 	int outDegree;                   /* Number of out-neighbors */
 	int *inNeighbors;                /* Array of in-neighbor indices */
 	int inDegree;                    /* Number of in-neighbors */
@@ -126,9 +127,11 @@ void UnitHeapRemove(UnitHeap *heap, int vertexId);
 GorderContext *InitGorderContext(HnswBuildState *buildstate, int windowSize);
 void FreeGorderContext(GorderContext *ctx);
 void ExtractGraphStructure(GorderContext *ctx);
+void ApplyRNGPruning(GorderContext *ctx);
 void ComputeGorderOrdering(GorderContext *ctx);
 void ApplyReordering(GorderContext *ctx);
 int ComputeSiblingScore(GorderContext *ctx, int u, int v);
+int ComputeNeighborScore(GorderContext *ctx, int u, int v);
 int ComputeNeighborScore(GorderContext *ctx, int u, int v);
 void UpdateScoresForVertex(GorderContext *ctx, int vertexIdx, int operation);
 
