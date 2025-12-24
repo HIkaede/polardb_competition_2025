@@ -3,24 +3,10 @@
 
 #include "hnsw.h"
 
-/* SIMD support detection and configuration */
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-#define HNSW_SIMD_X86
 #include <immintrin.h>
 
-/* CPU feature detection flags */
-extern bool hnsw_has_avx2;
-extern bool hnsw_has_avx512;
-
-/* Initialize SIMD capability detection (call once at startup) */
-void HnswInitSimdCapabilities(void);
-
 /* SIMD-optimized neighbor intersection functions */
-int ComputeIntersectionCountSIMD(const int *arr1, int len1, const int *arr2, int len2);
-int ComputeIntersectionCountAVX2(const int *arr1, int len1, const int *arr2, int len2);
 int ComputeIntersectionCountAVX512(const int *arr1, int len1, const int *arr2, int len2);
-
-#endif /* HNSW_SIMD_X86 */
 
 /*
  * Gorder Algorithm Implementation for HNSW Graph Reordering
