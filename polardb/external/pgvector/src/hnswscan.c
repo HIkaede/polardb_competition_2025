@@ -126,10 +126,17 @@ ReorderCandidates(IndexScanDesc scan, List *candidates)
 	HnswScanOpaque so = (HnswScanOpaque) scan->opaque;
 	ListCell   *lc;
 	Relation	heapRel = scan->heapRelation;
-	TupleTableSlot *slot = table_slot_create(heapRel, NULL);
-	int			attrNum = scan->indexRelation->rd_index->indkey.values[0];
+	TupleTableSlot *slot = so->reorderSlot;
+	int			attrNum = so->reorderAttrNum;
 	FmgrInfo   *procinfo = so->support.procinfo;
 	Oid			collation = so->support.collation;
+	int			len = list_length(candidates);
+
+	if (slot == NULL)
+	{
+		slot = table_slot_create(heapRel, NULL);
+		so->reorderSlot = slot;
+	}
 
 	foreach(lc, candidates)
 	{
@@ -162,31 +169,27 @@ ReorderCandidates(IndexScanDesc scan, List *candidates)
 			sc->distance = get_float8_infinity();
 	}
 
-	ExecDropSingleTupleTableSlot(slot);
+	if (len <= 1 || len <= hnsw_ef_search)
+		return;
 
 	{
-		int			len = list_length(candidates);
+		HnswSearchCandidate **arr = palloc(sizeof(HnswSearchCandidate *) * len);
+		int			i = 0;
 
-		if (len > 1)
+		foreach(lc, candidates)
 		{
-			HnswSearchCandidate **arr = palloc(sizeof(HnswSearchCandidate *) * len);
-			int			i = 0;
-
-			foreach(lc, candidates)
-			{
-				arr[i++] = (HnswSearchCandidate *) lfirst(lc);
-			}
-
-			qsort(arr, len, sizeof(HnswSearchCandidate *), CompareCandidates);
-
-			i = 0;
-			foreach(lc, candidates)
-			{
-				lfirst(lc) = arr[i++];
-			}
-
-			pfree(arr);
+			arr[i++] = (HnswSearchCandidate *) lfirst(lc);
 		}
+
+		qsort(arr, len, sizeof(HnswSearchCandidate *), CompareCandidates);
+
+		i = 0;
+		foreach(lc, candidates)
+		{
+			lfirst(lc) = arr[i++];
+		}
+
+		pfree(arr);
 	}
 }
 
@@ -258,6 +261,8 @@ hnswbeginscan(Relation index, int nkeys, int norderbys)
 	/* Add 256 extra bytes to fill last block when close */
 	maxMemory = (double) work_mem * hnsw_scan_mem_multiplier * 1024.0 + 256;
 	so->maxMemory = Min(maxMemory, (double) SIZE_MAX);
+	so->reorderSlot = NULL;
+	so->reorderAttrNum = index->rd_index->indkey.values[0];
 
 	scan->opaque = so;
 
@@ -502,6 +507,9 @@ void
 hnswendscan(IndexScanDesc scan)
 {
 	HnswScanOpaque so = (HnswScanOpaque) scan->opaque;
+
+	if (so->reorderSlot)
+		ExecDropSingleTupleTableSlot(so->reorderSlot);
 
 	MemoryContextDelete(so->tmpCtx);
 

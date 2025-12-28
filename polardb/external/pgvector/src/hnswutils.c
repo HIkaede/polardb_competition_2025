@@ -797,6 +797,16 @@ GetElementDistance(char *base, HnswElement element, HnswQuery * q, HnswSupport *
 	return HnswGetDistance(q->value, value, support);
 }
 
+/* Prefetch element payload to warm cache before distance computation */
+static inline void
+HnswPrefetchElementValue(char *base, HnswElement element)
+{
+	if (element == NULL)
+		return;
+
+	HNSW_PREFETCH(HnswPtrAccess(base, element->value));
+}
+
 /*
  * Allocate a search candidate
  */
@@ -952,6 +962,9 @@ HnswLoadUnvisitedFromMemory(char *base, HnswElement element, HnswUnvisited * unv
 	{
 		HnswCandidate *hc = &localNeighborhood->items[i];
 		bool		found;
+
+		/* Prefetch candidate value before we consider it */
+		HnswPrefetchElementValue(base, HnswPtrAccess(base, hc->element));
 
 		AddToVisited(base, v, hc->element, true, &found);
 
@@ -1129,6 +1142,7 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 			if (inMemory)
 			{
 				eElement = unvisited[i].element;
+				HnswPrefetchElementValue(base, eElement);
 				eDistance = GetElementDistance(base, eElement, q, support);
 			}
 			else

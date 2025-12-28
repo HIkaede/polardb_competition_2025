@@ -370,15 +370,23 @@ AddElementInMemory(char *base, HnswGraph * graph, HnswElement element)
  * Update neighbors
  */
 static void
-UpdateNeighborsInMemory(char *base, HnswSupport * support, HnswElement e, int m)
+UpdateNeighborsInMemory(char *base, HnswSupport * support, HnswElement e, int m, HnswGraph *graph)
 {
 	for (int lc = e->level; lc >= 0; lc--)
 	{
+		/*
+		 * Use coarse-grained lock for upper layers to keep high-level routing
+		 * stable while still allowing fine-grained level-0 updates to run in
+		 * parallel.
+		 */
+		bool		lockUpper = lc > 0;
 		int			lm = HnswGetLayerM(m, lc);
 		Size		neighborsSize = HNSW_NEIGHBOR_ARRAY_SIZE(lm);
 		HnswNeighborArray *neighbors = palloc(neighborsSize);
 
 		/* Copy neighbors to local memory */
+		if (lockUpper)
+			LWLockAcquire(&graph->upperLock, LW_EXCLUSIVE);
 		LWLockAcquire(&e->lock, LW_SHARED);
 		memcpy(neighbors, HnswGetNeighbors(base, e, lc), neighborsSize);
 		LWLockRelease(&e->lock);
@@ -395,6 +403,9 @@ UpdateNeighborsInMemory(char *base, HnswSupport * support, HnswElement e, int m)
 			HnswUpdateConnection(base, HnswGetNeighbors(base, neighborElement, lc), e, hc->distance, lm, NULL, NULL, support);
 			LWLockRelease(&neighborElement->lock);
 		}
+
+		if (lockUpper)
+			LWLockRelease(&graph->upperLock);
 	}
 }
 
@@ -415,7 +426,7 @@ UpdateGraphInMemory(HnswSupport * support, HnswElement element, int m, HnswEleme
 	AddElementInMemory(base, graph, element);
 
 	/* Update neighbors */
-	UpdateNeighborsInMemory(base, support, element, m);
+	UpdateNeighborsInMemory(base, support, element, m, graph);
 
 	/* Update entry point if needed (already have lock) */
 	if (entryPoint == NULL || element->level > entryPoint->level)
@@ -646,6 +657,7 @@ InitGraph(HnswGraph * graph, char *base, Size memoryTotal)
 	LWLockInitialize(&graph->entryLock, hnsw_lock_tranche_id);
 	LWLockInitialize(&graph->entryWaitLock, hnsw_lock_tranche_id);
 	LWLockInitialize(&graph->allocatorLock, hnsw_lock_tranche_id);
+	LWLockInitialize(&graph->upperLock, hnsw_lock_tranche_id);
 	LWLockInitialize(&graph->flushLock, hnsw_lock_tranche_id);
 }
 
@@ -1078,6 +1090,10 @@ ComputeParallelWorkers(Relation heap, Relation index)
 	parallel_workers = plan_create_index_workers(RelationGetRelid(heap), RelationGetRelid(index));
 	if (parallel_workers == 0)
 		return 0;
+
+	/* Prefer to use additional workers when allowed to smooth load balancing */
+	if (max_parallel_maintenance_workers > parallel_workers)
+		parallel_workers = Min(max_parallel_maintenance_workers, parallel_workers * 2);
 
 	/* Use parallel_workers storage parameter on table if set */
 	parallel_workers = RelationGetParallelWorkers(heap, -1);

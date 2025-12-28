@@ -84,6 +84,13 @@
 #define HnswIsElementTuple(tup) ((tup)->type == HNSW_ELEMENT_TUPLE_TYPE)
 #define HnswIsNeighborTuple(tup) ((tup)->type == HNSW_NEIGHBOR_TUPLE_TYPE)
 
+/* Prefetch helper (read, high temporal locality) */
+#if defined(__GNUC__)
+#define HNSW_PREFETCH(addr) __builtin_prefetch((addr), 0, 3)
+#else
+#define HNSW_PREFETCH(addr) ((void) 0)
+#endif
+
 /* 2 * M connections for ground layer */
 #define HnswGetLayerM(m, layer) (layer == 0 ? (m) * 2 : (m))
 
@@ -217,6 +224,9 @@ typedef struct HnswGraph
 	LWLock		allocatorLock;
 	Size		memoryUsed;
 	Size		memoryTotal;
+
+	/* Concurrency control */
+	LWLock		upperLock;
 
 	/* Flushed state */
 	LWLock		flushLock;
@@ -406,6 +416,9 @@ typedef struct HnswScanOpaqueData
 	double		previousDistance;
 	Size		maxMemory;
 	MemoryContext tmpCtx;
+
+	TupleTableSlot *reorderSlot; /* Reused slot for re-ranking heap fetches */
+	int			reorderAttrNum;
 
 	/* Support functions */
 	HnswSupport support;
