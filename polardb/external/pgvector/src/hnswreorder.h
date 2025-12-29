@@ -24,8 +24,8 @@ int ComputeIntersectionCountAVX512(const int *arr1, int len1, const int *arr2, i
 
 /* Configuration parameters */
 #define GORDER_DEFAULT_WINDOW_SIZE 5
-#define GORDER_HUB_THRESHOLD_FACTOR 1.0  /* sqrt(N) threshold for hub filtering */
-#define GORDER_MAX_SCORE 1000000  /* Maximum score for Unit Heap buckets */
+#define GORDER_HUB_THRESHOLD_FACTOR 1.2  /* sqrt(N) threshold for hub filtering */
+#define GORDER_MAX_SCORE 5000000  /* Maximum score for Unit Heap buckets (increased for enhanced scoring) */
 
 
 /*

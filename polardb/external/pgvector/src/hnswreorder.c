@@ -437,7 +437,7 @@ ExtractGraphStructure(GorderContext *ctx)
 
 	/* Third pass: Fill in-neighbor arrays */
 	/* Parallelize with atomic counters for thread safety */
-	#pragma omp parallel for schedule(dynamic, 64) private(j) num_threads(72)
+	#pragma omp parallel for schedule(dynamic, 64) private(j)
 	for (i = 0; i < ctx->numVertices; i++)
 	{
 		GorderVertex *v = &ctx->vertices[i];
@@ -509,11 +509,13 @@ ApplyRNGPruning(GorderContext *ctx)
 			int vIdx = u->outNeighbors[j];
 			float d_uv;
 			bool hasWitness = false;
+			Datum vValue;
 
 			if (vIdx < 0)
 				continue;  /* Already pruned or invalid */
 
 			d_uv = u->outDistances[j];
+			vValue = HnswGetValue(base, ctx->vertices[vIdx].element);  /* Pre-load vValue */
 
 			/* Check all other neighbors w of u as potential witnesses */
 			for (k = 0; k < u->outDegree; k++)
@@ -521,7 +523,7 @@ ApplyRNGPruning(GorderContext *ctx)
 				int wIdx = u->outNeighbors[k];
 				float d_uw, d_wv;
 				GorderVertex *w;
-				Datum wValue, vValue;
+				Datum wValue;
 
 				if (k == j || wIdx < 0)
 					continue;
@@ -535,7 +537,7 @@ ApplyRNGPruning(GorderContext *ctx)
 				/* Now compute d(w,v) using the distance function */
 				w = &ctx->vertices[wIdx];
 				wValue = HnswGetValue(base, w->element);
-				vValue = HnswGetValue(base, ctx->vertices[vIdx].element);
+				/* vValue already pre-loaded above to avoid redundant HnswGetValue calls */
 
 				d_wv = DatumGetFloat8(FunctionCall2Coll(support->procinfo,
 														support->collation,
@@ -716,8 +718,14 @@ ComputeSiblingScore(GorderContext *ctx, int u, int v)
 
 /*
  * ComputeNeighborScore - Compute neighbor score between two vertices
- * 
- * S_n(u, v) = 2 if mutual edge, 1 if single directed edge, 0 otherwise
+ *
+ * Enhanced scoring for better cache locality:
+ * - Mutual edge: score = 3 (increased from 2 for stronger preference)
+ * - Single directed edge: score = 1
+ * - No edge: score = 0
+ *
+ * The higher mutual edge weight prioritizes strongly connected components,
+ * improving graph locality and reducing cache misses during search.
  */
 int
 ComputeNeighborScore(GorderContext *ctx, int u, int v)
@@ -749,7 +757,7 @@ ComputeNeighborScore(GorderContext *ctx, int u, int v)
 	}
 
 	if (uToV && vToU)
-		return 2;				/* Mutual edge */
+		return 3;				/* Mutual edge - increased from 2 for stronger locality */
 	else if (uToV || vToU)
 		return 1;				/* Single directed edge */
 	else
@@ -830,7 +838,7 @@ UpdateScoresForVertex(GorderContext *ctx, int centerIdx, int operation)
 		}
 	}
 
-	/* 2. Update Sibling Scores (S_s) */
+	/* 2. Update Sibling Scores (S_s) - with connectivity boost */
 	/* For each in-neighbor (parent) of center */
 	for (i = 0; i < center->inDegree; i++)
 	{
@@ -843,6 +851,13 @@ UpdateScoresForVertex(GorderContext *ctx, int centerIdx, int operation)
 			continue;
 		}
 
+		/* Connectivity boost: weight by parent's importance
+		 * Parents with higher out-degree are more important connectors.
+		 * Use log scaling to give reasonable boost without overwhelming.
+		 * Example: parent outDegree=4->1, 16->2, 64->3, 256->4
+		 */
+		int boostScore = (int)(log2((double)parent->outDegree + 1.0));
+
 		/* For each sibling (other out-neighbor of parent) */
 		for (j = 0; j < parent->outDegree; j++)
 		{
@@ -851,11 +866,11 @@ UpdateScoresForVertex(GorderContext *ctx, int centerIdx, int operation)
 			if (siblingIdx != centerIdx && siblingIdx >= 0 &&
 				!ctx->vertices[siblingIdx].visited)
 			{
-				/* Add +1 for each shared parent */
+				/* Add connectivity-boosted score for each shared parent */
 				if (operation > 0)
-					UnitHeapIncrement(ctx->heap, siblingIdx, 1);
+					UnitHeapIncrement(ctx->heap, siblingIdx, boostScore);
 				else
-					UnitHeapDecrement(ctx->heap, siblingIdx, 1);
+					UnitHeapDecrement(ctx->heap, siblingIdx, boostScore);
 			}
 		}
 	}
@@ -881,8 +896,27 @@ ComputeGorderOrdering(GorderContext *ctx)
 
 	elog(DEBUG1, "Gorder: Computing ordering with window size %d", ctx->windowSize);
 
-	/* Initialize heap */
+	/* Initialize heap with degree-aware initial scoring */
 	ctx->heap = CreateUnitHeap(ctx->numVertices, GORDER_MAX_SCORE);
+
+	/* Initialize vertex scores based on degree for better starting point.
+	 * High-degree vertices get higher initial scores to prioritize them.
+	 * Use logarithmic scaling to avoid overwhelming dynamic updates.
+	 */
+	for (i = 0; i < ctx->numVertices; i++)
+	{
+		int degree = ctx->vertices[i].outDegree + ctx->vertices[i].inDegree;
+		if (degree > 0)
+		{
+			/* Logarithmic scaling: score ~ log2(degree + 1)
+			 * This gives reasonable boost to high-degree vertices
+			 * while preserving the dynamic nature of the algorithm.
+			 * Example: degree=1->1, degree=16->4, degree=64->6, degree=256->8
+			 */
+			int initialScore = (int)(log2((double)degree + 1.0) * 2.0);
+			UnitHeapIncrement(ctx->heap, i, initialScore);
+		}
+	}
 
 	/* Find starting vertex: highest degree vertex */
 	for (i = 0; i < ctx->numVertices; i++)
