@@ -1246,26 +1246,101 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 		if (tuples != NULL)
 			(*tuples) += unvisitedLength;
 
-		for (int i = 0; i < unvisitedLength; i++)
+		/*
+		 * Batch distance calculations for in-memory paths to interleave memory
+		 * latency and math. Disk paths remain one-at-a-time since they already
+		 * gate on buffer access.
+		 */
+		if (inMemory)
 		{
-			HnswElement eElement;
-			HnswSearchCandidate *e;
-			double		eDistance;
-			bool		alwaysAdd = wlen < ef;
+			const int batch_size = 8;
+			HnswElement batchElem[8];
+			double		batchDist[8];
 
-			f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
-
-			if (inMemory)
+			for (int start = 0; start < unvisitedLength; start += batch_size)
 			{
-				eElement = unvisited[i].element;
-				HnswPrefetchElementValue(base, eElement);
-				eDistance = GetElementDistance(base, eElement, q, support);
+				int		batchCount = Min(batch_size, unvisitedLength - start);
+
+				/* Prefetch and compute distances */
+				for (int j = 0; j < batchCount; j++)
+				{
+					batchElem[j] = unvisited[start + j].element;
+					HnswPrefetchElementValue(base, batchElem[j]);
+				}
+
+				for (int j = 0; j < batchCount; j++)
+					batchDist[j] = GetElementDistance(base, batchElem[j], q, support);
+
+				/* Selection phase */
+				for (int j = 0; j < batchCount; j++)
+				{
+					HnswElement eElement = batchElem[j];
+					HnswSearchCandidate *e;
+					double		eDistance = batchDist[j];
+					bool		alwaysAdd = wlen < ef;
+
+					f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
+
+					if (eElement == NULL || !(eDistance < f->distance || alwaysAdd))
+					{
+						if (discarded != NULL)
+						{
+							/* Create a new candidate */
+							e = HnswInitSearchCandidate(base, eElement, eDistance);
+							pairingheap_add(*discarded, &e->w_node);
+						}
+
+						continue;
+					}
+
+					/* Make robust to issues */
+					if (eElement->level < lc)
+						continue;
+
+					/* Create a new candidate */
+					e = HnswInitSearchCandidate(base, eElement, eDistance);
+					pairingheap_add(C, &e->c_node);
+					pairingheap_add(W, &e->w_node);
+					result_updated = true;
+
+					/*
+					 * Do not count elements being deleted towards ef when vacuuming. It
+					 * would be ideal to do this for inserts as well, but this
+					 * could affect insert performance.
+					 */
+					if (CountElement(skipElement, eElement))
+					{
+						wlen++;
+
+						/* No need to decrement wlen */
+						if (wlen > ef)
+						{
+							HnswSearchCandidate *d = HnswGetSearchCandidate(w_node, pairingheap_remove_first(W));
+
+							if (discarded != NULL)
+								pairingheap_add(*discarded, &d->w_node);
+						}
+					}
+				}
 			}
-			else
+		}
+		else
+		{
+			for (int i = 0; i < unvisitedLength; i++)
 			{
-				ItemPointer indextid = &unvisited[i].indextid;
-				BlockNumber blkno = ItemPointerGetBlockNumber(indextid);
-				OffsetNumber offno = ItemPointerGetOffsetNumber(indextid);
+				HnswElement eElement;
+				HnswSearchCandidate *e;
+				double		eDistance;
+				bool		alwaysAdd = wlen < ef;
+				ItemPointer indextid;
+				BlockNumber blkno;
+				OffsetNumber offno;
+
+				f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
+
+				indextid = &unvisited[i].indextid;
+				blkno = ItemPointerGetBlockNumber(indextid);
+				offno = ItemPointerGetOffsetNumber(indextid);
 
 				/* Avoid any allocations if not adding */
 				eElement = NULL;
@@ -1273,46 +1348,46 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 
 				if (eElement == NULL)
 					continue;
-			}
 
-			if (eElement == NULL || !(eDistance < f->distance || alwaysAdd))
-			{
-				if (discarded != NULL)
+				if (eElement == NULL || !(eDistance < f->distance || alwaysAdd))
 				{
-					/* Create a new candidate */
-					e = HnswInitSearchCandidate(base, eElement, eDistance);
-					pairingheap_add(*discarded, &e->w_node);
+					if (discarded != NULL)
+					{
+						/* Create a new candidate */
+						e = HnswInitSearchCandidate(base, eElement, eDistance);
+						pairingheap_add(*discarded, &e->w_node);
+					}
+
+					continue;
 				}
 
-				continue;
-			}
+				/* Make robust to issues */
+				if (eElement->level < lc)
+					continue;
 
-			/* Make robust to issues */
-			if (eElement->level < lc)
-				continue;
+				/* Create a new candidate */
+				e = HnswInitSearchCandidate(base, eElement, eDistance);
+				pairingheap_add(C, &e->c_node);
+				pairingheap_add(W, &e->w_node);
+				result_updated = true;
 
-			/* Create a new candidate */
-			e = HnswInitSearchCandidate(base, eElement, eDistance);
-			pairingheap_add(C, &e->c_node);
-			pairingheap_add(W, &e->w_node);
-			result_updated = true;
-
-			/*
-			 * Do not count elements being deleted towards ef when vacuuming.
-			 * It would be ideal to do this for inserts as well, but this
-			 * could affect insert performance.
-			 */
-			if (CountElement(skipElement, eElement))
-			{
-				wlen++;
-
-				/* No need to decrement wlen */
-				if (wlen > ef)
+				/*
+				 * Do not count elements being deleted towards ef when vacuuming. It
+				 * would be ideal to do this for inserts as well, but this
+				 * could affect insert performance.
+				 */
+				if (CountElement(skipElement, eElement))
 				{
-					HnswSearchCandidate *d = HnswGetSearchCandidate(w_node, pairingheap_remove_first(W));
+					wlen++;
 
-					if (discarded != NULL)
-						pairingheap_add(*discarded, &d->w_node);
+					/* No need to decrement wlen */
+					if (wlen > ef)
+					{
+						HnswSearchCandidate *d = HnswGetSearchCandidate(w_node, pairingheap_remove_first(W));
+
+						if (discarded != NULL)
+							pairingheap_add(*discarded, &d->w_node);
+					}
 				}
 			}
 		}
