@@ -36,6 +36,7 @@
  */
 #include "postgres.h"
 
+#include <limits.h>
 #include <math.h>
 
 #include "access/parallel.h"
@@ -48,11 +49,16 @@
 #include "commands/progress.h"
 #include "hnsw.h"
 #include "miscadmin.h"
+#include "port/atomics.h"
 #include "optimizer/optimizer.h"
 #include "storage/bufmgr.h"
 #include "tcop/tcopprot.h"
 #include "utils/datum.h"
 #include "utils/memutils.h"
+#include "utils/snapmgr.h"
+#include "storage/fd.h"
+#include "miscadmin.h"
+#include "utils/hsearch.h"
 
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
@@ -72,6 +78,218 @@
 #define PARALLEL_KEY_HNSW_SHARED		UINT64CONST(0xA000000000000001)
 #define PARALLEL_KEY_HNSW_AREA			UINT64CONST(0xA000000000000002)
 #define PARALLEL_KEY_QUERY_TEXT			UINT64CONST(0xA000000000000003)
+
+#define HNSW_PARALLEL_BLOCK_CHUNK 128
+
+/*
+ * Reorder (ground layer) nodes to improve spatial locality before materializing
+ * pages. We approximate RCM by BFS that expands neighbors in ascending degree
+ * order, starting from the entry point and then the remaining low-degree nodes.
+ */
+typedef struct HnswReorderEntry
+{
+	HnswElement element;
+	int		degree;
+	bool	visited;
+} HnswReorderEntry;
+
+static int
+CompareReorderEntryPtr(const void *a, const void *b)
+{
+	const HnswReorderEntry *ea = *(const HnswReorderEntry *const *) a;
+	const HnswReorderEntry *eb = *(const HnswReorderEntry *const *) b;
+
+	if (ea->degree == eb->degree)
+		return 0;
+
+	return ea->degree < eb->degree ? -1 : 1;
+}
+
+static inline int
+HnswReorderNeighborDegree(HTAB *map, HnswElement element)
+{
+	bool		 found;
+	HnswReorderEntry *entry;
+
+	entry = (HnswReorderEntry *) hash_search(map, &element, HASH_FIND, &found);
+
+	return found ? entry->degree : 0;
+}
+
+static void
+SortNeighborsByDegree(HnswElement *neighbors, int count, HTAB *map)
+{
+	/*
+	 * Neighbor fanout is bounded (2 * m), so insertion sort is fine and keeps
+	 * the implementation simple.
+	 */
+	for (int i = 1; i < count; i++)
+	{
+		HnswElement key = neighbors[i];
+		int		keyDegree = HnswReorderNeighborDegree(map, key);
+		int		j = i - 1;
+
+		while (j >= 0 && HnswReorderNeighborDegree(map, neighbors[j]) > keyDegree)
+		{
+			neighbors[j + 1] = neighbors[j];
+			j--;
+		}
+
+		neighbors[j + 1] = key;
+	}
+}
+
+static void
+HnswReorderBfsFrom(HnswElement start, HnswBuildState *buildstate, HTAB *map,
+				   HnswElement *order, int64 total, int64 *orderLen,
+				   HnswElement *queue)
+{
+	int64		h = 0;
+	int64		t = 0;
+	char	   *base = buildstate->hnswarea;
+	bool		found;
+	HnswReorderEntry *entry;
+
+	if (start == NULL)
+		return;
+
+	entry = (HnswReorderEntry *) hash_search(map, &start, HASH_FIND, &found);
+	if (!found || entry->visited)
+		return;
+
+	entry->visited = true;
+	queue[t++] = start;
+
+	while (h < t && *orderLen < total)
+	{
+		HnswElement element = queue[h++];
+		HnswNeighborArray *neighbors;
+		HnswElement local[HNSW_MAX_M * 2];
+		int		localCount = 0;
+
+		order[(*orderLen)++] = element;
+
+		neighbors = HnswGetNeighbors(base, element, 0);
+		for (int i = 0; i < neighbors->length; i++)
+		{
+			HnswElement neighbor = HnswPtrAccess(base, neighbors->items[i].element);
+			HnswReorderEntry *nentry;
+
+			nentry = (HnswReorderEntry *) hash_search(map, &neighbor, HASH_FIND, &found);
+			if (!found || nentry->visited)
+				continue;
+
+			local[localCount++] = neighbor;
+		}
+
+		SortNeighborsByDegree(local, localCount, map);
+
+		for (int i = 0; i < localCount; i++)
+		{
+			HnswReorderEntry *nentry;
+
+			nentry = (HnswReorderEntry *) hash_search(map, &local[i], HASH_FIND, &found);
+			if (!found || nentry->visited)
+				continue;
+
+			nentry->visited = true;
+			queue[t++] = local[i];
+		}
+	}
+}
+
+static void
+HnswApplyReordering(HnswBuildState *buildstate)
+{
+	HnswGraph  *graph = buildstate->graph;
+	char	   *base = buildstate->hnswarea;
+	HnswElementPtr iter;
+	int64		total = 0;
+	HTAB	   *map;
+	HASHCTL	ctl;
+	MemoryContext oldCtx;
+	Size		orderBytes;
+	Size		entryBytes;
+	long		hashSize;
+	HnswElement *order;
+	HnswElement *queue;
+	int64		orderLen = 0;
+	HnswElement entryPoint;
+	HnswReorderEntry **entries;
+	int64		entryCount = 0;
+
+	for (iter = graph->head; !HnswPtrIsNull(base, iter); iter = HnswPtrAccess(base, iter)->next)
+		total++;
+
+	if (total < 2)
+		return;
+
+	oldCtx = MemoryContextSwitchTo(buildstate->tmpCtx);
+	orderBytes = mul_size(sizeof(HnswElement), (Size) total);
+	entryBytes = mul_size(sizeof(HnswReorderEntry *), (Size) total);
+	order = palloc(orderBytes);
+	queue = palloc(orderBytes);
+	entries = palloc(entryBytes);
+
+	MemSet(&ctl, 0, sizeof(ctl));
+	ctl.keysize = sizeof(HnswElement);
+	ctl.entrysize = sizeof(HnswReorderEntry);
+	ctl.hcxt = buildstate->tmpCtx;
+
+	{
+		int64		hashTarget;
+
+		hashTarget = (total >= (int64) (LONG_MAX / 2)) ? (int64) LONG_MAX : total * 2;
+		hashSize = (long) hashTarget;
+	}
+	if (hashSize < 1024)
+		hashSize = 1024;
+
+	map = hash_create("hnsw reorder map", hashSize, &ctl,
+					 HASH_ELEM | HASH_CONTEXT | HASH_BLOBS);
+
+	for (iter = graph->head; !HnswPtrIsNull(base, iter); iter = HnswPtrAccess(base, iter)->next)
+	{
+		HnswElement element = HnswPtrAccess(base, iter);
+		bool		 found;
+		HnswReorderEntry *entry;
+
+		entry = (HnswReorderEntry *) hash_search(map, &element, HASH_ENTER, &found);
+		entry->element = element;
+		entry->degree = HnswGetNeighbors(base, element, 0)->length;
+		entry->visited = false;
+	}
+
+	entryPoint = HnswPtrAccess(base, graph->entryPoint);
+	HnswReorderBfsFrom(entryPoint, buildstate, map, order, total, &orderLen, queue);
+
+	/* Collect unvisited seeds ordered by degree, then BFS from each */
+	for (iter = graph->head; !HnswPtrIsNull(base, iter); iter = HnswPtrAccess(base, iter)->next)
+	{
+		HnswElement element = HnswPtrAccess(base, iter);
+		HnswReorderEntry *entry = (HnswReorderEntry *) hash_search(map, &element, HASH_FIND, NULL);
+
+		if (entry == NULL || entry->visited)
+			continue;
+
+		entries[entryCount++] = entry;
+	}
+
+	qsort(entries, entryCount, sizeof(HnswReorderEntry *), CompareReorderEntryPtr);
+
+	for (int64 i = 0; i < entryCount && orderLen < total; i++)
+		HnswReorderBfsFrom(entries[i]->element, buildstate, map, order, total, &orderLen, queue);
+
+	if (orderLen > 0)
+	{
+		for (int64 i = 0; i < orderLen - 1; i++)
+			HnswPtrStore(base, order[i]->next, order[i + 1]);
+		HnswPtrStore(base, order[orderLen - 1]->next, (HnswElement) NULL);
+		HnswPtrStore(base, graph->head, order[0]);
+	}
+
+	MemoryContextSwitchTo(oldCtx);
+}
 
 /*
  * Create the metapage
@@ -298,9 +516,18 @@ FlushPages(HnswBuildState * buildstate)
 	elog(INFO, "memory: %zu MB", buildstate->graph->memoryUsed / (1024 * 1024));
 #endif
 
+	/*
+	 * Reorder the ground layer to improve cache friendliness before laying out
+	 * tuples on disk so related nodes end up physically closer together.
+	 */
+	HnswApplyReordering(buildstate);
+
 	CreateMetaPage(buildstate);
 	CreateGraphPages(buildstate);
 	WriteNeighborTuples(buildstate);
+
+	/* Export mmap snapshot for read-only queries (best-effort) */
+	HnswExportMmap(buildstate->index, buildstate->graph, buildstate->hnswarea, buildstate->dimensions, buildstate->m);
 
 	buildstate->graph->flushed = true;
 	MemoryContextReset(buildstate->graphCtx);
@@ -555,9 +782,9 @@ InsertTuple(Relation index, Datum *values, bool *isnull, ItemPointer heaptid, Hn
 		return HnswInsertTupleOnDisk(index, support, value, heaptid, true);
 	}
 
-	/* Ok, we can proceed to allocate the element */
-	element = HnswInitElement(base, heaptid, buildstate->m, buildstate->ml, buildstate->maxLevel, allocator);
-	valuePtr = HnswAlloc(allocator, valueSize);
+	/* Ok, we can proceed to allocate the element and co-locate value + neighbors */
+	element = HnswInitElementWithValue(base, heaptid, buildstate->m, buildstate->ml, buildstate->maxLevel, allocator, valueSize);
+	valuePtr = HnswPtrAccess(base, element->value);
 
 	/*
 	 * We have now allocated the space needed for the element, so we don't
@@ -815,9 +1042,9 @@ static void
 HnswParallelScanAndInsert(Relation heapRel, Relation indexRel, HnswShared * hnswshared, char *hnswarea, bool progress)
 {
 	HnswBuildState buildstate;
-	TableScanDesc scan;
-	double		reltuples;
+	double		reltuples = 0;
 	IndexInfo  *indexInfo;
+	Snapshot	snapshot;
 
 	/* Join parallel scan */
 	indexInfo = BuildIndexInfo(indexRel);
@@ -826,11 +1053,32 @@ HnswParallelScanAndInsert(Relation heapRel, Relation indexRel, HnswShared * hnsw
 	buildstate.graph = &hnswshared->graphData;
 	buildstate.hnswarea = hnswarea;
 	InitAllocator(&buildstate.allocator, &HnswSharedMemoryAlloc, &buildstate);
-	scan = table_beginscan_parallel(heapRel,
-									ParallelTableScanFromHnswShared(hnswshared));
-	reltuples = table_index_build_scan(heapRel, indexRel, indexInfo,
-									   true, progress, BuildCallback,
-									   (void *) &buildstate, scan);
+
+	/* Use block-chunk scheduler to keep each worker on contiguous ranges */
+	snapshot = hnswshared->isconcurrent ? RegisterSnapshot(GetTransactionSnapshot()) : SnapshotAny;
+
+	for (;;)
+	{
+		uint32		start = pg_atomic_fetch_add_u32(&hnswshared->nextBlock, hnswshared->blockChunk);
+		BlockNumber	startblk;
+		BlockNumber	numblocks;
+
+		if (start >= hnswshared->nblocks)
+			break;
+
+		startblk = start;
+		numblocks = hnswshared->blockChunk;
+		if (startblk + numblocks > hnswshared->nblocks)
+			numblocks = hnswshared->nblocks - startblk;
+
+		reltuples += table_index_build_range_scan(heapRel, indexRel, indexInfo,
+											 false, true, progress,
+											 startblk, numblocks,
+											 BuildCallback, (void *) &buildstate, NULL);
+	}
+
+	if (IsMVCCSnapshot(snapshot))
+		UnregisterSnapshot(snapshot);
 
 	/* Record statistics */
 	SpinLockAcquire(&hnswshared->mutex);
@@ -1013,6 +1261,9 @@ HnswBeginParallel(HnswBuildState * buildstate, bool isconcurrent, int request)
 	hnswshared->heaprelid = RelationGetRelid(buildstate->heap);
 	hnswshared->indexrelid = RelationGetRelid(buildstate->index);
 	hnswshared->isconcurrent = isconcurrent;
+	hnswshared->nblocks = RelationGetNumberOfBlocks(buildstate->heap);
+	hnswshared->blockChunk = HNSW_PARALLEL_BLOCK_CHUNK;
+	pg_atomic_init_u32(&hnswshared->nextBlock, 0);
 	ConditionVariableInit(&hnswshared->workersdonecv);
 	SpinLockInit(&hnswshared->mutex);
 	/* Initialize mutable state */

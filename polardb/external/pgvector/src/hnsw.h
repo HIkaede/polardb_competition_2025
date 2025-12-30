@@ -8,6 +8,7 @@
 #include "lib/pairingheap.h"
 #include "nodes/execnodes.h"
 #include "port.h"				/* for random() */
+#include "port/atomics.h"
 #include "utils/relptr.h"
 #include "utils/sampling.h"
 #include "vector.h"
@@ -93,6 +94,10 @@
 
 /* 2 * M connections for ground layer */
 #define HnswGetLayerM(m, layer) (layer == 0 ? (m) * 2 : (m))
+
+/* mmap snapshot */
+#define HNSW_MMAP_MAGIC 0x484E5357	/* 'HNSW' */
+#define HNSW_MMAP_VERSION 1
 
 /* Patience limit for adaptive early stopping in search */
 #define HNSW_SEARCH_PATIENCE 30
@@ -239,6 +244,9 @@ typedef struct HnswShared
 	Oid			heaprelid;
 	Oid			indexrelid;
 	bool		isconcurrent;
+	BlockNumber nblocks;
+	uint32		blockChunk;
+	pg_atomic_uint32 nextBlock;
 
 	/* Worker progress */
 	ConditionVariable workersdonecv;
@@ -388,6 +396,20 @@ typedef struct HnswNeighborTupleData
 
 typedef HnswNeighborTupleData * HnswNeighborTuple;
 
+typedef struct HnswMmapHeaderData
+{
+	uint32		magic;
+	uint32		version;
+	uint32		dimensions;
+	uint32		m;
+	uint64		memorySize;
+	uint64		headOffset;
+	uint64		entryOffset;
+	double		indtuples;
+} HnswMmapHeaderData;
+
+typedef HnswMmapHeaderData * HnswMmapHeader;
+
 typedef union
 {
 	struct pointerhash_hash *pointers;
@@ -416,6 +438,14 @@ typedef struct HnswScanOpaqueData
 	double		previousDistance;
 	Size		maxMemory;
 	MemoryContext tmpCtx;
+
+	/* mmap snapshot (read-only) */
+	bool		mmap_enabled;
+	void	   *mmap_full;
+	Size		mmap_maplen;
+	char	   *mmap_base;
+	struct HnswMmapHeaderData *mmap_header;
+	int			mmap_fd;
 
 	TupleTableSlot *reorderSlot; /* Reused slot for re-ranking heap fetches */
 	int			reorderAttrNum;
@@ -468,6 +498,7 @@ HnswElement HnswGetEntryPoint(Relation index);
 void		HnswGetMetaPageInfo(Relation index, int *m, HnswElement * entryPoint);
 void	   *HnswAlloc(HnswAllocator * allocator, Size size);
 HnswElement HnswInitElement(char *base, ItemPointer tid, int m, double ml, int maxLevel, HnswAllocator * alloc);
+HnswElement HnswInitElementWithValue(char *base, ItemPointer tid, int m, double ml, int maxLevel, HnswAllocator * alloc, Size valueSize);
 HnswElement HnswInitElementFromBlock(BlockNumber blkno, OffsetNumber offno);
 void		HnswFindElementNeighbors(char *base, HnswElement element, HnswElement entryPoint, Relation index, HnswSupport * support, int m, int efConstruction, bool existing, int patience);
 HnswSearchCandidate *HnswEntryCandidate(char *base, HnswElement em, HnswQuery * q, Relation rel, HnswSupport * support, bool loadVec);
@@ -480,6 +511,7 @@ bool		HnswInsertTupleOnDisk(Relation index, HnswSupport * support, Datum value, 
 void		HnswUpdateNeighborsOnDisk(Relation index, HnswSupport * support, HnswElement e, int m, bool checkExisting, bool building);
 void		HnswLoadElementFromTuple(HnswElement element, HnswElementTuple etup, bool loadHeaptids, bool loadVec);
 void		HnswLoadElement(HnswElement element, double *distance, HnswQuery * q, Relation index, HnswSupport * support, bool loadVec, double *maxDistance);
+void		HnswExportMmap(Relation index, HnswGraph *graph, char *base, int dimensions, int m);
 bool		HnswFormIndexValue(Datum *out, Datum *values, bool *isnull, const HnswTypeInfo * typeInfo, HnswSupport * support);
 void		HnswSetElementTuple(char *base, HnswElementTuple etup, HnswElement element);
 void		HnswUpdateConnection(char *base, HnswNeighborArray * neighbors, HnswElement newElement, float distance, int lm, int *updateIdx, Relation index, HnswSupport * support);

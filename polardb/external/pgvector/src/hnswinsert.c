@@ -711,44 +711,32 @@ HnswInsertTupleOnDisk(Relation index, HnswSupport * support, Datum value, ItemPo
 	/* Get m and entry point */
 	HnswGetMetaPageInfo(index, &m, &entryPoint);
 
-	/* Create an element */
-	element = HnswInitElement(base, heaptid, m, HnswGetMl(m), HnswGetMaxLevel(m), NULL);
-
+	/* Create an element with co-located value + neighbors */
 	if (support->is_sq8)
 	{
 		if (support->is_halfvec)
 		{
 			HalfVector *hvec = DatumGetHalfVector(value);
+			Size		valueSize = VECTOR_SQ8_SIZE(hvec->dim);
 
-			/* HalfVector uses unused field similarly - check if already quantized */
-			if (hvec->unused)
-				HnswPtrStore(base, element->value, (char *) hvec);
-			else
-			{
-				VectorSQ8 *vecSq8 = palloc(VECTOR_SQ8_SIZE(hvec->dim));
-
-				QuantizeHalfVector(hvec, vecSq8);
-				HnswPtrStore(base, element->value, (char *) vecSq8);
-			}
+			element = HnswInitElementWithValue(base, heaptid, m, HnswGetMl(m), HnswGetMaxLevel(m), NULL, valueSize);
+			QuantizeHalfVector(hvec, (VectorSQ8 *) HnswPtrAccess(base, element->value));
 		}
 		else
 		{
 			Vector *vec = DatumGetVector(value);
+			Size		valueSize = VECTOR_SQ8_SIZE(vec->dim);
 
-			if (vec->unused)
-				HnswPtrStore(base, element->value, (char *) vec);
-			else
-			{
-				VectorSQ8 *vecSq8 = palloc(VECTOR_SQ8_SIZE(vec->dim));
-
-				QuantizeVector(vec, vecSq8);
-				HnswPtrStore(base, element->value, (char *) vecSq8);
-			}
+			element = HnswInitElementWithValue(base, heaptid, m, HnswGetMl(m), HnswGetMaxLevel(m), NULL, valueSize);
+			QuantizeVector(vec, (VectorSQ8 *) HnswPtrAccess(base, element->value));
 		}
 	}
 	else
 	{
-		HnswPtrStore(base, element->value, DatumGetPointer(value));
+		Size		valueSize = VARSIZE_ANY(DatumGetPointer(value));
+
+		element = HnswInitElementWithValue(base, heaptid, m, HnswGetMl(m), HnswGetMaxLevel(m), NULL, valueSize);
+		memcpy(HnswPtrAccess(base, element->value), DatumGetPointer(value), valueSize);
 	}
 
 	/* Prevent concurrent inserts when likely updating entry point */

@@ -11,9 +11,13 @@
 #include "lib/pairingheap.h"
 #include "sparsevec.h"
 #include "storage/bufmgr.h"
+#include "storage/fd.h"
 #include "utils/datum.h"
 #include "utils/memdebug.h"
 #include "utils/rel.h"
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
@@ -144,6 +148,61 @@ HnswGetPatience(Relation index)
 		return opts->patience;
 
 	return HNSW_DEFAULT_PATIENCE;
+}
+
+static inline void
+BuildMmapPath(Relation index, char *path, Size pathlen)
+{
+	snprintf(path, pathlen, "base/%u/%u.hnswmap",
+			index->rd_node.dbNode,
+			index->rd_node.relNode);
+}
+
+void
+HnswExportMmap(Relation index, HnswGraph *graph, char *base, int dimensions, int m)
+{
+	char		path[MAXPGPATH];
+	int			fd;
+	HnswMmapHeaderData hdr;
+	Size		sz;
+	ssize_t	wrote;
+
+	/* Only export when graph is backed by a contiguous area */
+	if (base == NULL)
+		return;
+
+	BuildMmapPath(index, path, sizeof(path));
+	fd = OpenTransientFilePerm(path, O_CREAT | O_TRUNC | O_WRONLY | PG_BINARY, S_IRUSR | S_IWUSR);
+	if (fd < 0)
+	{
+		elog(DEBUG1, "hnsw mmap export skipped (open failed): %m");
+		return;
+	}
+
+	MemSet(&hdr, 0, sizeof(hdr));
+	hdr.magic = HNSW_MMAP_MAGIC;
+	hdr.version = HNSW_MMAP_VERSION;
+	hdr.dimensions = dimensions;
+	hdr.m = m;
+	hdr.memorySize = graph->memoryUsed;
+	hdr.indtuples = graph->indtuples;
+	hdr.headOffset = HnswPtrIsNull(base, graph->head) ? 0 : (uint64) ((char *) HnswPtrAccess(base, graph->head) - base);
+	hdr.entryOffset = HnswPtrIsNull(base, graph->entryPoint) ? 0 : (uint64) ((char *) HnswPtrAccess(base, graph->entryPoint) - base);
+
+	sz = sizeof(hdr);
+	wrote = write(fd, &hdr, sz);
+	if (wrote != sz)
+		goto done;
+
+	sz = hdr.memorySize;
+	wrote = write(fd, base, sz);
+	if (wrote != sz)
+		goto done;
+
+	(void) pg_fsync(fd);
+
+done:
+	CloseTransientFile(fd);
 }
 
 /*
@@ -312,6 +371,77 @@ HnswInitNeighbors(char *base, HnswElement element, int m, HnswAllocator * alloca
 }
 
 /*
+ * Compute contiguous size and layout neighbors and optional value into one slab
+ */
+static HnswElement
+HnswInitElementInternal(char *base, ItemPointer heaptid, int m, double ml, int maxLevel, HnswAllocator * allocator, Size valueSize, bool includeValue)
+{
+	int			level = (int) (-log(RandomDouble()) * ml);
+	Size		offset;
+	Size		total;
+	char		*chunk;
+	HnswElement element;
+	HnswNeighborArrayPtr *neighborList;
+
+	if (level > maxLevel)
+		level = maxLevel;
+
+	/*
+	 * Layout: element | neighbor ptr array | neighbor arrays (all levels) | optional value
+	 */
+	total = MAXALIGN(sizeof(HnswElementData));
+	total += MAXALIGN(sizeof(HnswNeighborArrayPtr) * (level + 1));
+
+	for (int lc = 0; lc <= level; lc++)
+		total += MAXALIGN(HNSW_NEIGHBOR_ARRAY_SIZE(HnswGetLayerM(m, lc)));
+
+	if (includeValue && valueSize > 0)
+		total += MAXALIGN(valueSize);
+
+	chunk = HnswAlloc(allocator, total);
+
+	/* Initialize element header */
+	element = (HnswElement) chunk;
+	element->heaptidsLength = 0;
+	HnswAddHeapTid(element, heaptid);
+	element->level = level;
+	element->deleted = 0;
+	element->version = 1;
+	element->blkno = InvalidBlockNumber;
+	element->offno = InvalidOffsetNumber;
+	element->neighborOffno = InvalidOffsetNumber;
+	element->neighborPage = InvalidBlockNumber;
+
+	offset = MAXALIGN(sizeof(HnswElementData));
+	neighborList = (HnswNeighborArrayPtr *) (chunk + offset);
+	HnswPtrStore(base, element->neighbors, neighborList);
+	offset += MAXALIGN(sizeof(HnswNeighborArrayPtr) * (level + 1));
+
+	for (int lc = 0; lc <= level; lc++)
+	{
+		int			lm = HnswGetLayerM(m, lc);
+		HnswNeighborArray *a = (HnswNeighborArray *) (chunk + offset);
+
+		a->length = 0;
+		a->closerSet = false;
+		HnswPtrStore(base, neighborList[lc], a);
+
+		offset += MAXALIGN(HNSW_NEIGHBOR_ARRAY_SIZE(lm));
+	}
+
+	if (includeValue && valueSize > 0)
+	{
+		char *valuePtr = chunk + offset;
+
+		HnswPtrStore(base, element->value, valuePtr);
+	}
+	else
+		HnswPtrStore(base, element->value, (Pointer) NULL);
+
+	return element;
+}
+
+/*
  * Allocate memory from the allocator
  */
 void *
@@ -329,27 +459,13 @@ HnswAlloc(HnswAllocator * allocator, Size size)
 HnswElement
 HnswInitElement(char *base, ItemPointer heaptid, int m, double ml, int maxLevel, HnswAllocator * allocator)
 {
-	HnswElement element = HnswAlloc(allocator, sizeof(HnswElementData));
+	return HnswInitElementInternal(base, heaptid, m, ml, maxLevel, allocator, 0, false);
+}
 
-	int			level = (int) (-log(RandomDouble()) * ml);
-
-	/* Cap level */
-	if (level > maxLevel)
-		level = maxLevel;
-
-	element->heaptidsLength = 0;
-	HnswAddHeapTid(element, heaptid);
-
-	element->level = level;
-	element->deleted = 0;
-	/* Start at one to make it easier to find issues */
-	element->version = 1;
-
-	HnswInitNeighbors(base, element, m, allocator);
-
-	HnswPtrStore(base, element->value, (Pointer) NULL);
-
-	return element;
+HnswElement
+HnswInitElementWithValue(char *base, ItemPointer heaptid, int m, double ml, int maxLevel, HnswAllocator * allocator, Size valueSize)
+{
+	return HnswInitElementInternal(base, heaptid, m, ml, maxLevel, allocator, valueSize, true);
 }
 
 /*
