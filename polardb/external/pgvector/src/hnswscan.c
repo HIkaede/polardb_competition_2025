@@ -1,12 +1,265 @@
 #include "postgres.h"
 
+#include <float.h>
+#include <math.h>
+
 #include "access/relscan.h"
 #include "hnsw.h"
 #include "pgstat.h"
+#include "port/atomics.h"
+#include "storage/barrier.h"
 #include "storage/bufmgr.h"
 #include "storage/lmgr.h"
 #include "utils/float.h"
 #include "utils/memutils.h"
+
+/*
+ * Allocate enough room for the largest supported in-memory vector
+ * representation (halfvec doubles max dims) with a small safety pad.
+ */
+#define HNSW_WARM_CACHE_MAX_BYTES (HNSW_MAX_DIM * sizeof(float) * 2 + 64)
+#define HNSW_WARM_GAIN_MIN 0.05
+#define HNSW_WARM_GAIN_MED 0.35
+#define HNSW_WARM_GAIN_HIGH 0.75
+
+typedef struct HnswWarmCacheEntry
+{
+	pg_atomic_uint64 seq;		/* even = stable, odd = being written */
+	bool		valid;
+	Oid			indexRelid;
+	BlockNumber blkno;
+	OffsetNumber offno;
+	int16		level;
+	Size		valueSize;
+	char		*data;
+} HnswWarmCacheEntry;
+
+typedef struct HnswWarmEntrySnapshot
+{
+	BlockNumber blkno;
+	OffsetNumber offno;
+	int16		level;
+	double		distance;
+} HnswWarmEntrySnapshot;
+
+static MemoryContext hnswWarmCacheCtx = NULL;
+static HnswWarmCacheEntry *hnswWarmCache = NULL;
+static pg_atomic_uint64 hnswWarmClock;
+static bool hnswWarmCacheInitialized = false;
+static int		 hnswWarmCacheSize = 0;
+
+static void HnswWarmCacheInit(int cacheSize);
+static uint32 HnswWarmCacheNextSlot(void);
+static bool HnswWarmEntryTryDistance(HnswWarmCacheEntry *entry, Oid relid, Datum value, HnswSupport *support, HnswWarmEntrySnapshot *snapshot);
+static bool HnswMaybeUseWarmStart(Relation index, HnswSupport *support, Datum value, double baselineDistance, HnswQuery *q, HnswSearchCandidate **candidate, int *ef_override);
+static void HnswWarmCacheStore(Relation index, Datum value, List *w);
+
+static void
+HnswWarmCacheInit(int cacheSize)
+{
+	MemoryContext oldCtx;
+	int			i;
+
+	if (cacheSize < HNSW_MIN_WARM_CACHE_SIZE)
+		cacheSize = HNSW_MIN_WARM_CACHE_SIZE;
+	if (cacheSize > HNSW_MAX_WARM_CACHE_SIZE)
+		cacheSize = HNSW_MAX_WARM_CACHE_SIZE;
+
+	if (hnswWarmCacheInitialized && cacheSize == hnswWarmCacheSize)
+		return;
+
+	if (hnswWarmCacheCtx == NULL)
+	{
+		oldCtx = MemoryContextSwitchTo(TopMemoryContext);
+		hnswWarmCacheCtx = AllocSetContextCreate(TopMemoryContext,
+									 "Hnsw warm start cache",
+									 ALLOCSET_SMALL_SIZES);
+		MemoryContextSwitchTo(oldCtx);
+	}
+
+	MemoryContextReset(hnswWarmCacheCtx);
+
+	oldCtx = MemoryContextSwitchTo(hnswWarmCacheCtx);
+	hnswWarmCache = MemoryContextAllocZero(hnswWarmCacheCtx, sizeof(HnswWarmCacheEntry) * cacheSize);
+	for (i = 0; i < cacheSize; i++)
+	{
+		HnswWarmCacheEntry *entry = &hnswWarmCache[i];
+
+		pg_atomic_init_u64(&entry->seq, 0);
+		entry->data = MemoryContextAlloc(hnswWarmCacheCtx, HNSW_WARM_CACHE_MAX_BYTES);
+		entry->valid = false;
+		entry->valueSize = 0;
+		entry->indexRelid = InvalidOid;
+		entry->blkno = InvalidBlockNumber;
+		entry->offno = InvalidOffsetNumber;
+		entry->level = 0;
+	}
+	MemoryContextSwitchTo(oldCtx);
+
+	pg_atomic_init_u64(&hnswWarmClock, 0);
+	hnswWarmCacheInitialized = true;
+	hnswWarmCacheSize = cacheSize;
+}
+
+static uint32
+HnswWarmCacheNextSlot(void)
+{
+	uint64		next;
+
+	next = pg_atomic_fetch_add_u64(&hnswWarmClock, 1);
+
+	if (hnswWarmCacheSize <= 0)
+		return 0;
+
+	return (uint32) ((next + 1) % hnswWarmCacheSize);
+}
+
+static bool
+HnswWarmEntryTryDistance(HnswWarmCacheEntry *entry, Oid relid, Datum value, HnswSupport *support, HnswWarmEntrySnapshot *snapshot)
+{
+	uint64		seq1;
+	uint64		seq2;
+
+	if (!entry->valid || entry->data == NULL)
+		return false;
+
+	seq1 = pg_atomic_read_u64(&entry->seq);
+	if (seq1 & 1)
+		return false;
+
+	pg_read_barrier();
+
+	if (!entry->valid || entry->indexRelid != relid || entry->valueSize == 0)
+		return false;
+
+	pg_read_barrier();
+
+	seq2 = pg_atomic_read_u64(&entry->seq);
+	if (seq1 != seq2 || (seq2 & 1))
+		return false;
+
+	snapshot->distance = HnswComputeDistance(value, PointerGetDatum(entry->data), support);
+	snapshot->blkno = entry->blkno;
+	snapshot->offno = entry->offno;
+	snapshot->level = entry->level;
+
+	return true;
+}
+
+static bool
+HnswMaybeUseWarmStart(Relation index, HnswSupport *support, Datum value, double baselineDistance, HnswQuery *q, HnswSearchCandidate **candidate, int *ef_override)
+{
+	Oid			relid = RelationGetRelid(index);
+	HnswWarmEntrySnapshot bestSnapshot;
+	double		bestDistance = get_float8_infinity();
+	bool		found = false;
+	int			cacheSize;
+	double		baselineMag;
+	double		improvement;
+	double		gain;
+	HnswElement warmEntry;
+
+	cacheSize = HnswGetWarmCacheSize(index);
+	HnswWarmCacheInit(cacheSize);
+
+	if (!hnswWarmCacheInitialized || hnswWarmCacheSize <= 0 || !PointerIsValid(DatumGetPointer(value)))
+		return false;
+
+	for (int i = 0; i < hnswWarmCacheSize; i++)
+	{
+		HnswWarmEntrySnapshot snapshot;
+
+		if (!HnswWarmEntryTryDistance(&hnswWarmCache[i], relid, value, support, &snapshot))
+			continue;
+
+		if (snapshot.distance < bestDistance)
+		{
+			bestDistance = snapshot.distance;
+			bestSnapshot = snapshot;
+			found = true;
+		}
+	}
+
+	if (!found)
+		return false;
+
+	/* Compare improvement instead of absolute thresholds to stay metric agnostic. */
+	baselineMag = Max(fabs(baselineDistance), fabs(bestDistance));
+	improvement = baselineDistance - bestDistance;
+	if (baselineMag < 1e-9)
+		baselineMag = 1.0;
+
+	gain = improvement / baselineMag;
+
+	if (gain < HNSW_WARM_GAIN_MIN)
+		return false;
+
+	*ef_override = hnsw_ef_search;
+	if (gain > HNSW_WARM_GAIN_HIGH || fabs(bestDistance) < 1e-6)
+		*ef_override = Max(16, hnsw_ef_search / 2);
+	else if (gain > HNSW_WARM_GAIN_MED)
+		*ef_override = hnsw_ef_search;
+
+	if (*ef_override < 1)
+		*ef_override = 1;
+
+	warmEntry = HnswInitElementFromBlock(bestSnapshot.blkno, bestSnapshot.offno);
+	warmEntry->level = bestSnapshot.level;
+	*candidate = HnswEntryCandidate(NULL, warmEntry, q, index, support, false);
+
+	return true;
+}
+
+static void
+HnswWarmCacheStore(Relation index, Datum value, List *w)
+{
+	HnswSearchCandidate *sc;
+	HnswElement element;
+	char	   *base = NULL;
+	Size		size;
+	uint32		slot;
+	HnswWarmCacheEntry *entry;
+	int			cacheSize;
+
+	if (!PointerIsValid(DatumGetPointer(value)) || list_length(w) == 0)
+		return;
+
+	sc = llast(w);
+	element = HnswPtrAccess(base, sc->element);
+
+	if (element == NULL)
+		return;
+
+	size = VARSIZE_ANY(DatumGetPointer(value));
+
+	if (size > HNSW_WARM_CACHE_MAX_BYTES)
+		return;
+
+	cacheSize = HnswGetWarmCacheSize(index);
+	HnswWarmCacheInit(cacheSize);
+
+	if (!hnswWarmCacheInitialized || hnswWarmCacheSize <= 0)
+		return;
+
+	slot = HnswWarmCacheNextSlot();
+	entry = &hnswWarmCache[slot];
+
+	/* seq lock: odd during write, even when stable */
+	pg_atomic_fetch_add_u64(&entry->seq, 1);
+
+	memcpy(entry->data, DatumGetPointer(value), size);
+	pg_write_barrier();
+
+	entry->valueSize = size;
+	entry->indexRelid = RelationGetRelid(index);
+	entry->blkno = element->blkno;
+	entry->offno = element->offno;
+	entry->level = element->level;
+	entry->valid = true;
+
+	pg_write_barrier();
+	pg_atomic_fetch_add_u64(&entry->seq, 1);
+}
 
 /*
  * Algorithm 5 from paper
@@ -24,6 +277,10 @@ GetScanItems(IndexScanDesc scan, Datum value)
 	char	   *base = NULL;
 	HnswQuery  *q = &so->q;
 	int			patience = HnswGetPatience(index);
+	HnswSearchCandidate *entryCandidate;
+	HnswSearchCandidate *warmCandidate = NULL;
+	int			groundEf = hnsw_ef_search;
+	double		baselineDistance;
 
 	/* Get m and entry point */
 	HnswGetMetaPageInfo(index, &m, &entryPoint);
@@ -34,7 +291,19 @@ GetScanItems(IndexScanDesc scan, Datum value)
 	if (entryPoint == NULL)
 		return NIL;
 
-	ep = list_make1(HnswEntryCandidate(base, entryPoint, q, index, support, false));
+	entryCandidate = HnswEntryCandidate(base, entryPoint, q, index, support, false);
+	baselineDistance = entryCandidate->distance;
+
+	if (HnswMaybeUseWarmStart(index, support, value, baselineDistance, q, &warmCandidate, &groundEf))
+	{
+		ep = list_make1(warmCandidate);
+		w = HnswSearchLayer(base, q, ep, groundEf, 0, index, support, m, false, NULL, &so->v, hnsw_iterative_scan != HNSW_ITERATIVE_SCAN_OFF ? &so->discarded : NULL, true, &so->tuples, patience);
+		HnswWarmCacheStore(index, value, w);
+		pfree(entryCandidate);
+		return w;
+	}
+
+	ep = list_make1(entryCandidate);
 
 	for (int lc = entryPoint->level; lc >= 1; lc--)
 	{
@@ -42,7 +311,10 @@ GetScanItems(IndexScanDesc scan, Datum value)
 		ep = w;
 	}
 
-	return HnswSearchLayer(base, q, ep, hnsw_ef_search, 0, index, support, m, false, NULL, &so->v, hnsw_iterative_scan != HNSW_ITERATIVE_SCAN_OFF ? &so->discarded : NULL, true, &so->tuples, patience);
+	w = HnswSearchLayer(base, q, ep, hnsw_ef_search, 0, index, support, m, false, NULL, &so->v, hnsw_iterative_scan != HNSW_ITERATIVE_SCAN_OFF ? &so->discarded : NULL, true, &so->tuples, patience);
+	HnswWarmCacheStore(index, value, w);
+
+	return w;
 }
 
 /*

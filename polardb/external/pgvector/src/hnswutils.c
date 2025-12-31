@@ -148,6 +148,20 @@ HnswGetPatience(Relation index)
 }
 
 /*
+ * Get warm-start cache size
+ */
+int
+HnswGetWarmCacheSize(Relation index)
+{
+	HnswOptions *opts = (HnswOptions *) index->rd_options;
+
+	if (opts)
+		return opts->warmCacheSize;
+
+	return HNSW_DEFAULT_WARM_CACHE_SIZE;
+}
+
+/*
  * Get the Gorder window size for graph reordering
  */
 int
@@ -738,6 +752,16 @@ HnswGetDistance(Datum a, Datum b, HnswSupport * support)
 	}
 
 	return DatumGetFloat8(FunctionCall2Coll(support->procinfo, support->collation, a, b));
+}
+
+/*
+ * Shared distance helper so other modules can reuse the exact same
+ * distance logic (including SQ8 handling) without duplicating code.
+ */
+double
+HnswComputeDistance(Datum a, Datum b, HnswSupport * support)
+{
+	return HnswGetDistance(a, b, support);
 }
 
 /*

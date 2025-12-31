@@ -44,6 +44,10 @@
 #define HNSW_MIN_EF_SEARCH		1
 #define HNSW_MAX_EF_SEARCH		1000
 
+#define HNSW_DEFAULT_WARM_CACHE_SIZE	32
+#define HNSW_MIN_WARM_CACHE_SIZE	1
+#define HNSW_MAX_WARM_CACHE_SIZE	1024
+
 #define HNSW_DEFAULT_PATIENCE	30
 #define HNSW_MIN_PATIENCE		1
 #define HNSW_MAX_PATIENCE		1000
@@ -193,6 +197,7 @@ typedef struct HnswOptions
 	int			efConstruction; /* size of dynamic candidate list */
 	int			patience;		/* patience limit for adaptive early stopping */
 	int			gorderWindowSize; /* window size for Gorder reordering */
+	int		warmCacheSize; /* size of warm-start cache */
 }			HnswOptions;
 
 typedef struct HnswGraph
@@ -437,10 +442,12 @@ int			HnswGetM(Relation index);
 int			HnswGetEfConstruction(Relation index);
 int			HnswGetPatience(Relation index);
 int			HnswGetGorderWindowSize(Relation index);
+int			HnswGetWarmCacheSize(Relation index);
 FmgrInfo   *HnswOptionalProcInfo(Relation index, uint16 procnum);
 void		HnswInitSupport(HnswSupport * support, Relation index);
 Datum		HnswNormValue(const HnswTypeInfo * typeInfo, Oid collation, Datum value);
 bool		HnswCheckNorm(HnswSupport * support, Datum value);
+double		HnswComputeDistance(Datum a, Datum b, HnswSupport * support);
 Buffer		HnswNewBuffer(Relation index, ForkNumber forkNum);
 void		HnswInitPage(Buffer buf, Page page);
 void		HnswInit(void);
