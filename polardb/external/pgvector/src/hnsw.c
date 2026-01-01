@@ -87,8 +87,6 @@ HnswInit(void)
 					  HNSW_DEFAULT_PATIENCE, HNSW_MIN_PATIENCE, HNSW_MAX_PATIENCE, AccessExclusiveLock);
 	add_int_reloption(hnsw_relopt_kind, "gorder_window_size", "Window size for Gorder graph reordering",
 					  GORDER_DEFAULT_WINDOW_SIZE, 3, 50, AccessExclusiveLock);
-	add_int_reloption(hnsw_relopt_kind, "warm_cache_size", "Size of the warm-start entry cache",
-					  HNSW_DEFAULT_WARM_CACHE_SIZE, HNSW_MIN_WARM_CACHE_SIZE, HNSW_MAX_WARM_CACHE_SIZE, AccessExclusiveLock);
 
 	DefineCustomIntVariable("hnsw.ef_search", "Sets the size of the dynamic candidate list for search",
 							"Valid range is 1..1000.", &hnsw_ef_search,
@@ -243,7 +241,6 @@ hnswoptions(Datum reloptions, bool validate)
 		{"ef_construction", RELOPT_TYPE_INT, offsetof(HnswOptions, efConstruction)},
 		{"patience", RELOPT_TYPE_INT, offsetof(HnswOptions, patience)},
 		{"gorder_window_size", RELOPT_TYPE_INT, offsetof(HnswOptions, gorderWindowSize)},
-		{"warm_cache_size", RELOPT_TYPE_INT, offsetof(HnswOptions, warmCacheSize)},
 	};
 
 	return (bytea *) build_reloptions(reloptions, validate,
