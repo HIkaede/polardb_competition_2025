@@ -104,6 +104,7 @@ CreateMetaPage(HnswBuildState * buildstate)
 	metap->entryOffno = InvalidOffsetNumber;
 	metap->entryLevel = -1;
 	metap->insertPage = InvalidBlockNumber;
+	metap->dsmHandle = buildstate->persistentDSM;	/* Will be set if parallel build used */
 	((PageHeader) page)->pd_lower =
 		((char *) metap + sizeof(HnswMetaPageData)) - (char *) page;
 
@@ -764,7 +765,9 @@ InitBuildState(HnswBuildState * buildstate, Relation heap, Relation index, Index
 	buildstate->hnswleader = NULL;
 	buildstate->hnswshared = NULL;
 	buildstate->hnswarea = NULL;
+	buildstate->persistentDSM = DSM_HANDLE_INVALID;
 }
+
 
 /*
  * Free resources
@@ -1130,11 +1133,46 @@ BuildGraph(HnswBuildState * buildstate)
 		buildstate->indtuples = buildstate->graph->indtuples;
 	}
 
-	/* Flush pages */
+	/*
+	 * Finalize graph - always create metapage
+	 */
 	if (!buildstate->graph->flushed)
-		FlushPages(buildstate);
+	{
+		/* Always create metapage so index file exists */
+		CreateMetaPage(buildstate);
 
-	/* End parallel build */
+		if (buildstate->hnswleader != NULL)
+		{
+			/*
+			 * Parallel build was used - pin the DSM to make it persistent
+			 * Graph data stays in shared memory, don't write to disk
+			 */
+			HnswGorderReorder(buildstate);
+
+			/* Pin the parallel context's DSM segment */
+			HnswPinBuildDSM(buildstate->hnswleader->pcxt->seg, buildstate->index);
+			buildstate->persistentDSM = dsm_segment_handle(buildstate->hnswleader->pcxt->seg);
+
+			buildstate->graph->flushed = true;
+
+			ereport(DEBUG1,
+					(errmsg("hnsw index %s using persistent DSM: %zu bytes, handle %u",
+							RelationGetRelationName(buildstate->index),
+							buildstate->graph->memoryUsed,
+							buildstate->persistentDSM)));
+		}
+		else
+		{
+			/* Traditional non-parallel build - write all pages to disk */
+			HnswGorderReorder(buildstate);
+			CreateGraphPages(buildstate);
+			WriteNeighborTuples(buildstate);
+			buildstate->graph->flushed = true;
+			MemoryContextReset(buildstate->graphCtx);
+		}
+	}
+
+	/* End parallel build (but DSM stays pinned if we pinned it) */
 	if (buildstate->hnswleader)
 		HnswEndParallel(buildstate->hnswleader);
 }

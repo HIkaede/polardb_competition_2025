@@ -21,12 +21,22 @@ GetScanItems(IndexScanDesc scan, Datum value)
 	List	   *w;
 	int			m;
 	HnswElement entryPoint;
-	char	   *base = NULL;
+	char	   *base = so->useSharedMemory ? so->hnswarea : NULL;
 	HnswQuery  *q = &so->q;
 	int			patience = HnswGetPatience(index);
 
-	/* Get m and entry point */
-	HnswGetMetaPageInfo(index, &m, &entryPoint);
+	/* Get m and entry point - use DSM path for entry point if available */
+	HnswGetMetaPageInfo(index, &m, NULL);
+
+	if (so->useSharedMemory && so->dsmHandle != NULL)
+	{
+		entryPoint = HnswGetEntryPointFromDSM(so->dsmHandle);
+	}
+	else
+	{
+		HnswGetMetaPageInfo(index, NULL, &entryPoint);
+		base = NULL;
+	}
 
 	q->value = value;
 	so->m = m;
@@ -54,7 +64,7 @@ ResumeScanItems(IndexScanDesc scan)
 	HnswScanOpaque so = (HnswScanOpaque) scan->opaque;
 	Relation	index = scan->indexRelation;
 	List	   *ep = NIL;
-	char	   *base = NULL;
+	char	   *base = so->useSharedMemory ? so->hnswarea : NULL;
 	int			batch_size = hnsw_ef_search;
 	int			patience = HnswGetPatience(index);
 
@@ -124,6 +134,10 @@ hnswbeginscan(Relation index, int nkeys, int norderbys)
 	IndexScanDesc scan;
 	HnswScanOpaque so;
 	double		maxMemory;
+	Buffer		buf;
+	Page		page;
+	HnswMetaPage metap;
+	dsm_handle	dsmHandle;
 
 	scan = RelationGetIndexScan(index, nkeys, norderbys);
 
@@ -145,6 +159,28 @@ hnswbeginscan(Relation index, int nkeys, int norderbys)
 	/* Add 256 extra bytes to fill last block when close */
 	maxMemory = (double) work_mem * hnsw_scan_mem_multiplier * 1024.0 + 256;
 	so->maxMemory = Min(maxMemory, (double) SIZE_MAX);
+
+	/*
+	 * Try to attach to persistent DSM by reading handle from metapage
+	 */
+	buf = ReadBuffer(index, HNSW_METAPAGE_BLKNO);
+	LockBuffer(buf, BUFFER_LOCK_SHARE);
+	page = BufferGetPage(buf);
+	metap = HnswPageGetMeta(page);
+	dsmHandle = metap->dsmHandle;
+	UnlockReleaseBuffer(buf);
+
+	so->dsmHandle = HnswAttachScanDSM(dsmHandle);
+	if (so->dsmHandle != NULL)
+	{
+		so->useSharedMemory = true;
+		so->hnswarea = so->dsmHandle->hnswarea;
+	}
+	else
+	{
+		so->useSharedMemory = false;
+		so->hnswarea = NULL;
+	}
 
 	scan->opaque = so;
 
@@ -290,7 +326,7 @@ hnswgettuple(IndexScanDesc scan, ScanDirection dir)
 
 	for (;;)
 	{
-		char	   *base = NULL;
+		char	   *base = so->useSharedMemory ? so->hnswarea : NULL;
 		HnswSearchCandidate *sc;
 		HnswElement element;
 		ItemPointer heaptid;
@@ -386,6 +422,10 @@ void
 hnswendscan(IndexScanDesc scan)
 {
 	HnswScanOpaque so = (HnswScanOpaque) scan->opaque;
+
+	/* Detach from DSM if attached */
+	if (so->dsmHandle != NULL)
+		HnswDetachScanDSM(so->dsmHandle);
 
 	MemoryContextDelete(so->tmpCtx);
 

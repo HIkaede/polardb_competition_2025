@@ -819,7 +819,8 @@ HnswInitSearchCandidate(char *base, HnswElement element, double distance)
 HnswSearchCandidate *
 HnswEntryCandidate(char *base, HnswElement entryPoint, HnswQuery * q, Relation index, HnswSupport * support, bool loadVec)
 {
-	bool		inMemory = index == NULL;
+	/* inMemory is true when: 1) no index (pure build), or 2) DSM path (base != NULL) */
+	bool		inMemory = (index == NULL) || (base != NULL);
 	double		distance;
 
 	if (inMemory)
@@ -1043,7 +1044,8 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 	int			lm = HnswGetLayerM(m, lc);
 	HnswUnvisited *unvisited = palloc(lm * sizeof(HnswUnvisited));
 	int			unvisitedLength;
-	bool		inMemory = index == NULL;
+	/* inMemory is true when: 1) no index (pure build), or 2) DSM path (base != NULL) */
+	bool		inMemory = (index == NULL) || (base != NULL);
 	int			patience_limit = patience > 0 ? patience : HNSW_SEARCH_PATIENCE;
 	int			steps_without_improvement = 0;
 

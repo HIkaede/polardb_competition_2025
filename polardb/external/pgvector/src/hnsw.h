@@ -248,6 +248,42 @@ typedef struct HnswLeader
 	char	   *hnswarea;
 }			HnswLeader;
 
+/* DSM minimum index size threshold (10MB = 1280 blocks of 8KB) */
+#define HNSW_DSM_MIN_BLOCKS 1280
+
+/* DSM Scan Shared Structure - persists until index is dropped */
+typedef struct HnswScanDSM
+{
+	/* Index identification */
+	Oid			indexrelid;
+	uint32		dimensions;
+
+	/* Graph metadata */
+	int			m;
+	int			entryLevel;
+	Size		entryPointOffset;	/* Offset in hnswarea */
+	BlockNumber numBlocks;
+
+	/* Memory layout */
+	Size		totalSize;
+	Size		usedSize;
+
+	/* Concurrency control */
+	LWLock		lock;
+	pg_atomic_uint32 activeScans;
+
+	/* Graph state (embedded) */
+	HnswGraph	graphData;
+}			HnswScanDSM;
+
+/* DSM Handle for scan operations - wraps parallel build's HnswShared */
+typedef struct HnswScanDSMHandle
+{
+	dsm_segment *seg;
+	HnswShared *shared;		/* Points into DSM */
+	char	   *hnswarea;	/* Points into DSM */
+}			HnswScanDSMHandle;
+
 typedef struct HnswAllocator
 {
 	void	   *(*alloc) (Size size, void *state);
@@ -322,6 +358,9 @@ typedef struct HnswBuildState
 	HnswLeader *hnswleader;
 	HnswShared *hnswshared;
 	char	   *hnswarea;
+
+	/* Persistent DSM for scan optimization */
+	dsm_handle	persistentDSM;
 }			HnswBuildState;
 
 typedef struct HnswMetaPageData
@@ -335,6 +374,7 @@ typedef struct HnswMetaPageData
 	OffsetNumber entryOffno;
 	int16		entryLevel;
 	BlockNumber insertPage;
+	dsm_handle	dsmHandle;		/* Persistent DSM handle (DSM_HANDLE_INVALID if none) */
 }			HnswMetaPageData;
 
 typedef HnswMetaPageData * HnswMetaPage;
@@ -402,6 +442,11 @@ typedef struct HnswScanOpaqueData
 
 	/* Support functions */
 	HnswSupport support;
+
+	/* DSM scan support */
+	HnswScanDSMHandle *dsmHandle;
+	bool		useSharedMemory;
+	char	   *hnswarea;
 }			HnswScanOpaqueData;
 
 typedef HnswScanOpaqueData * HnswScanOpaque;
@@ -468,6 +513,13 @@ bool		HnswLoadNeighborTids(HnswElement element, ItemPointerData *indextids, Rela
 void		HnswInitLockTranche(void);
 const		HnswTypeInfo *HnswGetTypeInfo(Relation index);
 PGDLLEXPORT void HnswParallelBuildMain(dsm_segment *seg, shm_toc *toc);
+
+/* DSM management functions */
+void		HnswPinBuildDSM(dsm_segment *seg, Relation index);
+HnswScanDSMHandle *HnswAttachScanDSM(dsm_handle handle);
+void		HnswDetachScanDSM(HnswScanDSMHandle *handle);
+void		HnswUnpinDSM(dsm_handle handle);
+HnswElement HnswGetEntryPointFromDSM(HnswScanDSMHandle *handle);
 
 extern Datum l2_normalize(PG_FUNCTION_ARGS);
 
