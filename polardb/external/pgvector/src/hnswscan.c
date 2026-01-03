@@ -28,12 +28,18 @@ GetScanItems(IndexScanDesc scan, Datum value)
 	/* Get m and entry point - use DSM path for entry point if available */
 	HnswGetMetaPageInfo(index, &m, NULL);
 
+	ereport(WARNING,
+			(errmsg("HNSW Scan: useSharedMemory=%d, dsmHandle=%p, base=%p",
+					so->useSharedMemory, so->dsmHandle, base)));
+
 	if (so->useSharedMemory && so->dsmHandle != NULL)
 	{
+		ereport(WARNING, (errmsg("HNSW Scan: Using DSM path for entry point")));
 		entryPoint = HnswGetEntryPointFromDSM(so->dsmHandle);
 	}
 	else
 	{
+		ereport(WARNING, (errmsg("HNSW Scan: Using disk path for entry point")));
 		HnswGetMetaPageInfo(index, NULL, &entryPoint);
 		base = NULL;
 	}
@@ -42,7 +48,14 @@ GetScanItems(IndexScanDesc scan, Datum value)
 	so->m = m;
 
 	if (entryPoint == NULL)
+	{
+		ereport(WARNING, (errmsg("HNSW Scan: entryPoint is NULL, returning empty result")));
 		return NIL;
+	}
+
+	ereport(WARNING,
+			(errmsg("HNSW Scan: Starting search with entryPoint level=%d, m=%d",
+					entryPoint->level, m)));
 
 	ep = list_make1(HnswEntryCandidate(base, entryPoint, q, index, support, false));
 

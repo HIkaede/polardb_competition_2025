@@ -916,6 +916,11 @@ HnswEndParallel(HnswLeader * hnswleader)
 	/* Free last reference to MVCC snapshot, if one was used */
 	if (IsMVCCSnapshot(hnswleader->snapshot))
 		UnregisterSnapshot(hnswleader->snapshot);
+	
+	/* 
+	 * DestroyParallelContext will detach from DSM but won't destroy it
+	 * if it was pinned with dsm_pin_segment
+	 */
 	DestroyParallelContext(hnswleader->pcxt);
 	ExitParallelMode();
 }
@@ -1138,8 +1143,9 @@ BuildGraph(HnswBuildState * buildstate)
 	 */
 	if (!buildstate->graph->flushed)
 	{
-		/* Always create metapage so index file exists */
-		CreateMetaPage(buildstate);
+		ereport(WARNING,
+				(errmsg("HNSW Build: Finalizing - hnswleader=%p, persistentDSM=%u",
+						buildstate->hnswleader, buildstate->persistentDSM)));
 
 		if (buildstate->hnswleader != NULL)
 		{
@@ -1149,21 +1155,26 @@ BuildGraph(HnswBuildState * buildstate)
 			 */
 			HnswGorderReorder(buildstate);
 
-			/* Pin the parallel context's DSM segment */
+			/* Pin the parallel context's DSM segment FIRST */
 			HnswPinBuildDSM(buildstate->hnswleader->pcxt->seg, buildstate->index);
 			buildstate->persistentDSM = dsm_segment_handle(buildstate->hnswleader->pcxt->seg);
 
-			buildstate->graph->flushed = true;
+			ereport(WARNING,
+					(errmsg("HNSW Build: Using persistent DSM - handle=%u, memoryUsed=%zu bytes",
+							buildstate->persistentDSM,
+							buildstate->graph->memoryUsed)));
 
-			ereport(DEBUG1,
-					(errmsg("hnsw index %s using persistent DSM: %zu bytes, handle %u",
-							RelationGetRelationName(buildstate->index),
-							buildstate->graph->memoryUsed,
-							buildstate->persistentDSM)));
+			/* Create metapage AFTER setting persistentDSM so it gets saved */
+			CreateMetaPage(buildstate);
+
+			buildstate->graph->flushed = true;
 		}
 		else
 		{
 			/* Traditional non-parallel build - write all pages to disk */
+			/* Create metapage first since no DSM handle to set */
+			CreateMetaPage(buildstate);
+			
 			HnswGorderReorder(buildstate);
 			CreateGraphPages(buildstate);
 			WriteNeighborTuples(buildstate);

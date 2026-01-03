@@ -14,6 +14,9 @@
 #define PARALLEL_KEY_HNSW_SHARED	UINT64CONST(0xA000000000000001)
 #define PARALLEL_KEY_HNSW_AREA		UINT64CONST(0xA000000000000002)
 
+/* This must match the magic number used by CreateParallelContext */
+#define PARALLEL_MAGIC				0x50477c7c
+
 /*
  * Pin the parallel build's DSM segment to make it persistent
  * Called after parallel build completes successfully
@@ -50,27 +53,35 @@ HnswAttachScanDSM(dsm_handle handle)
 	shm_toc    *toc;
 
 	if (handle == DSM_HANDLE_INVALID)
+	{
+		ereport(WARNING, (errmsg("HNSW DSM: handle is DSM_HANDLE_INVALID")));
 		return NULL;
+	}
 
 	/* Attach to DSM segment */
 	seg = dsm_attach(handle);
 	if (seg == NULL)
 	{
-		ereport(DEBUG1,
-				(errmsg("failed to attach to DSM handle %u", handle)));
+		ereport(WARNING,
+				(errmsg("HNSW DSM: failed to attach to DSM handle %u", handle)));
 		return NULL;
 	}
 
 	/* Find shared data via TOC (same as parallel build) */
-	toc = shm_toc_attach(HNSW_MAGIC_NUMBER, dsm_segment_address(seg));
+	toc = shm_toc_attach(PARALLEL_MAGIC, dsm_segment_address(seg));
 	if (toc == NULL)
 	{
+		ereport(WARNING, (errmsg("HNSW DSM: failed to attach TOC for handle %u", handle)));
 		dsm_detach(seg);
 		return NULL;
 	}
 
 	shared = shm_toc_lookup(toc, PARALLEL_KEY_HNSW_SHARED, false);
 	hnswarea = shm_toc_lookup(toc, PARALLEL_KEY_HNSW_AREA, false);
+
+	ereport(WARNING,
+			(errmsg("HNSW DSM: attached successfully - handle=%u, shared=%p, hnswarea=%p",
+					handle, shared, hnswarea)));
 
 	/* Increment active scan count atomically */
 	pg_atomic_fetch_add_u32((pg_atomic_uint32 *) &shared->graphData.indtuples, 1);
@@ -80,6 +91,20 @@ HnswAttachScanDSM(dsm_handle handle)
 	result->seg = seg;
 	result->shared = shared;
 	result->hnswarea = hnswarea;
+
+	/* Check if entryPoint is valid */
+	if (relptr_is_null(shared->graphData.entryPoint.relptr))
+	{
+		ereport(WARNING,
+				(errmsg("HNSW DSM: entryPoint is NULL in shared memory")));
+	}
+	else
+	{
+		Size offset = relptr_offset(shared->graphData.entryPoint.relptr);
+		ereport(WARNING,
+				(errmsg("HNSW DSM: entryPoint offset=%zu, indtuples=%.0f",
+						offset, shared->graphData.indtuples)));
+	}
 
 	ereport(DEBUG2,
 			(errmsg("attached to DSM handle %u", handle)));
@@ -134,8 +159,27 @@ HnswUnpinDSM(dsm_handle handle)
 HnswElement
 HnswGetEntryPointFromDSM(HnswScanDSMHandle *handle)
 {
-	if (handle == NULL)
-		return NULL;
+	HnswElement result;
 
-	return HnswPtrAccess(handle->hnswarea, handle->shared->graphData.entryPoint);
+	if (handle == NULL)
+	{
+		ereport(WARNING, (errmsg("HNSW DSM: GetEntryPoint called with NULL handle")));
+		return NULL;
+	}
+
+	result = HnswPtrAccess(handle->hnswarea, handle->shared->graphData.entryPoint);
+
+	if (result == NULL)
+	{
+		ereport(WARNING, (errmsg("HNSW DSM: entryPoint resolved to NULL")));
+	}
+	else
+	{
+		ereport(WARNING,
+				(errmsg("HNSW DSM: entryPoint=%p, level=%d, heaptidsLength=%d, blkno=%u, offno=%u",
+						result, result->level, result->heaptidsLength,
+						result->blkno, result->offno)));
+	}
+
+	return result;
 }
