@@ -2,7 +2,6 @@
 
 #include <math.h>
 #include <string.h>
-#include <immintrin.h>
 
 #include "omp.h"
 #include "hnswreorder.h"
@@ -12,243 +11,62 @@
 #include "utils/hsearch.h"
 #include "fmgr.h"
 
-#define hnsw_simd_initialized true;
-
 /*
- * CreateUnitHeap - Create a bucket-based priority queue
+ * Rabbit Order Algorithm Implementation
  * 
- * Each bucket contains a doubly-linked list of vertices with the same score.
- * This allows O(1) increment/decrement operations instead of O(log N) for heap.
- */
-UnitHeap *
-CreateUnitHeap(int numNodes, int maxScore)
-{
-	UnitHeap   *heap;
-	int			i;
-
-	heap = (UnitHeap *) palloc0(sizeof(UnitHeap));
-	heap->maxScore = maxScore;
-	heap->currentMaxScore = 0;
-	heap->numNodes = numNodes;
-
-	/* Allocate buckets (one per possible score value) */
-	heap->buckets = (UnitHeapNode **) palloc0(sizeof(UnitHeapNode *) * (maxScore + 1));
-
-	/* Allocate all nodes */
-	heap->nodes = (UnitHeapNode *) palloc0(sizeof(UnitHeapNode) * numNodes);
-
-	/* Initialize nodes with score 0 in bucket 0 */
-	for (i = 0; i < numNodes; i++)
-	{
-		heap->nodes[i].vertexId = i;
-		heap->nodes[i].score = 0;
-		heap->nodes[i].bucketIdx = 0;
-		heap->nodes[i].prev = NULL;
-		heap->nodes[i].next = heap->buckets[0];
-		if (heap->buckets[0])
-			heap->buckets[0]->prev = &heap->nodes[i];
-		heap->buckets[0] = &heap->nodes[i];
-	}
-
-	return heap;
-}
-
-/*
- * FreeUnitHeap - Free Unit Heap memory
- */
-void
-FreeUnitHeap(UnitHeap *heap)
-{
-	if (heap)
-	{
-		if (heap->buckets)
-			pfree(heap->buckets);
-		if (heap->nodes)
-			pfree(heap->nodes);
-		pfree(heap);
-	}
-}
-
-/*
- * UnitHeapIncrement - Increment vertex score by delta (typically 1 or 2)
+ * Based on the SIGMOD 2016 paper, this implementation uses modularity-based
+ * hierarchical clustering to reorder vertices for improved cache locality.
  * 
- * Move the node from its current bucket to a higher bucket.
- * O(1) operation.
+ * Key differences from Gorder:
+ * - O(N log N) complexity vs O(N * d^2)
+ * - Community-based macro grouping vs sibling-based micro scoring
+ * - Single pass merge vs sliding window updates
  */
-void
-UnitHeapIncrement(UnitHeap *heap, int vertexId, int delta)
+
+/* Edge comparison function for qsort - sort by target vertex */
+static int
+CompareEdgesByTarget(const void *a, const void *b)
 {
-	UnitHeapNode *node = &heap->nodes[vertexId];
-	int			oldScore = node->score;
-	int			newScore;
-	int			oldBucket = node->bucketIdx;
-	int			newBucket;
+	const RabbitEdge *ea = (const RabbitEdge *) a;
+	const RabbitEdge *eb = (const RabbitEdge *) b;
+	
+	if (ea->target < eb->target)
+		return -1;
+	if (ea->target > eb->target)
+		return 1;
+	return 0;
+}
 
-	/* Check if node was already removed from heap */
-	if (oldBucket < 0)
-		return;
+/* Vertex-degree pair for sorting */
+typedef struct VertexDegree
+{
+	uint32_t	vertex;
+	int			degree;
+} VertexDegree;
 
-	newScore = oldScore + delta;
-
-	/* Sanity check */
-	if (newScore > heap->maxScore)
-		newScore = heap->maxScore;
-
-	if (newScore == oldScore)
-		return;
-
-	newBucket = newScore;
-
-	/* Remove from old bucket */
-	if (node->prev)
-		node->prev->next = node->next;
-	else
-		heap->buckets[oldBucket] = node->next;
-
-	if (node->next)
-		node->next->prev = node->prev;
-
-	/* Insert into new bucket at head */
-	node->score = newScore;
-	node->bucketIdx = newBucket;
-	node->prev = NULL;
-	node->next = heap->buckets[newBucket];
-	if (heap->buckets[newBucket])
-		heap->buckets[newBucket]->prev = node;
-	heap->buckets[newBucket] = node;
-
-	/* Update max score tracker */
-	if (newScore > heap->currentMaxScore)
-		heap->currentMaxScore = newScore;
+/* Comparison function for sorting by degree ascending */
+static int
+CompareByDegreeAsc(const void *a, const void *b)
+{
+	const VertexDegree *va = (const VertexDegree *) a;
+	const VertexDegree *vb = (const VertexDegree *) b;
+	
+	return va->degree - vb->degree;
 }
 
 /*
- * UnitHeapDecrement - Decrement vertex score by delta
- * 
- * Move the node from its current bucket to a lower bucket.
- * O(1) operation.
- */
-void
-UnitHeapDecrement(UnitHeap *heap, int vertexId, int delta)
-{
-	UnitHeapNode *node = &heap->nodes[vertexId];
-	int			oldScore = node->score;
-	int			newScore;
-	int			oldBucket = node->bucketIdx;
-	int			newBucket;
-
-	/* Check if node was already removed from heap */
-	if (oldBucket < 0)
-		return;
-
-	newScore = oldScore - delta;
-
-	/* Sanity check */
-	if (newScore < 0)
-		newScore = 0;
-
-	if (newScore == oldScore)
-		return;
-
-	newBucket = newScore;
-
-	/* Remove from old bucket */
-	if (node->prev)
-		node->prev->next = node->next;
-	else
-		heap->buckets[oldBucket] = node->next;
-
-	if (node->next)
-		node->next->prev = node->prev;
-
-	/* Insert into new bucket at head */
-	node->score = newScore;
-	node->bucketIdx = newBucket;
-	node->prev = NULL;
-	node->next = heap->buckets[newBucket];
-	if (heap->buckets[newBucket])
-		heap->buckets[newBucket]->prev = node;
-	heap->buckets[newBucket] = node;
-}
-
-/*
- * UnitHeapExtractMax - Extract vertex with maximum score
- * 
- * Returns vertex ID, or -1 if heap is empty.
- * Amortized O(1) operation.
- */
-int
-UnitHeapExtractMax(UnitHeap *heap)
-{
-	UnitHeapNode *node;
-	int			vertexId;
-
-	/* Find the highest non-empty bucket */
-	while (heap->currentMaxScore >= 0 && heap->buckets[heap->currentMaxScore] == NULL)
-		heap->currentMaxScore--;
-
-	if (heap->currentMaxScore < 0)
-		return -1;				/* Heap is empty */
-
-	/* Extract from highest bucket */
-	node = heap->buckets[heap->currentMaxScore];
-	vertexId = node->vertexId;
-
-	/* Remove from bucket */
-	heap->buckets[heap->currentMaxScore] = node->next;
-	if (node->next)
-		node->next->prev = NULL;
-
-	/* Mark as removed (score = -1) */
-	node->score = -1;
-	node->bucketIdx = -1;
-	node->prev = NULL;
-	node->next = NULL;
-
-	return vertexId;
-}
-
-/*
- * UnitHeapRemove - Remove a vertex from the heap (mark as ordered)
- */
-void
-UnitHeapRemove(UnitHeap *heap, int vertexId)
-{
-	UnitHeapNode *node = &heap->nodes[vertexId];
-	int			bucket = node->bucketIdx;
-
-	if (bucket < 0)
-		return;					/* Already removed */
-
-	/* Remove from bucket */
-	if (node->prev)
-		node->prev->next = node->next;
-	else
-		heap->buckets[bucket] = node->next;
-
-	if (node->next)
-		node->next->prev = node->prev;
-
-	/* Mark as removed */
-	node->score = -1;
-	node->bucketIdx = -1;
-	node->prev = NULL;
-	node->next = NULL;
-}
-
-/*
- * InitGorderContext - Initialize Gorder reordering context
+ * InitRabbitContext - Initialize Rabbit Order reordering context
  */
 GorderContext *
-InitGorderContext(HnswBuildState *buildstate, int windowSize)
+InitRabbitContext(HnswBuildState *buildstate)
 {
 	GorderContext *ctx;
 	HnswElement element;
 	int			count = 0;
+	int			i;
 
 	ctx = (GorderContext *) palloc0(sizeof(GorderContext));
 	ctx->buildstate = buildstate;
-	ctx->windowSize = windowSize;
 
 	/* Count vertices in layer 0 */
 	for (element = HnswPtrAccess(buildstate->hnswarea, buildstate->graph->head); 
@@ -263,27 +81,43 @@ InitGorderContext(HnswBuildState *buildstate, int windowSize)
 	if (count == 0)
 		return ctx;
 
-	/* Allocate arrays */
+	/* Allocate shared arrays */
 	ctx->vertices = (GorderVertex *) palloc0(sizeof(GorderVertex) * count);
 	ctx->ordering = (int *) palloc(sizeof(int) * count);
-	ctx->window = (int *) palloc(sizeof(int) * (windowSize + 1));
 	ctx->orderingSize = 0;
-	ctx->windowHead = 0;
 
-	/* Set hub threshold: sqrt(N) */
-	ctx->hubThreshold = (int) (sqrt((double) count) * GORDER_HUB_THRESHOLD_FACTOR);
+	/* Allocate Rabbit Order specific arrays */
+	ctx->coms = (uint32_t *) palloc(sizeof(uint32_t) * count);
+	ctx->vs = (RabbitVertex *) palloc0(sizeof(RabbitVertex) * count);
+	ctx->edges = (RabbitEdge **) palloc0(sizeof(RabbitEdge *) * count);
+	ctx->edgeCounts = (int *) palloc0(sizeof(int) * count);
+	ctx->edgeCapacities = (int *) palloc0(sizeof(int) * count);
+	ctx->sortedVertices = (uint32_t *) palloc(sizeof(uint32_t) * count);
+	
+	/* Initialize tops array with reasonable capacity */
+	ctx->topsCapacity = (count / 10) + 100;  /* Heuristic: ~10% become top-level */
+	ctx->tops = (uint32_t *) palloc(sizeof(uint32_t) * ctx->topsCapacity);
+	ctx->numTops = 0;
 
-	elog(DEBUG1, "Gorder: Initializing with %d vertices, hub threshold: %d, window size: %d",
-		 count, ctx->hubThreshold, windowSize);
+	/* Initialize community mapping: each vertex is its own community */
+	for (i = 0; i < count; i++)
+	{
+		ctx->coms[i] = (uint32_t) i;
+		ctx->vs[i].child = VMAX;
+		ctx->vs[i].sibling = VMAX;
+		ctx->vs[i].united_child = VMAX;
+	}
+
+	elog(DEBUG1, "Rabbit Order: Initializing with %d vertices", count);
 
 	return ctx;
 }
 
 /*
- * FreeGorderContext - Free Gorder context
+ * FreeRabbitContext - Free Rabbit Order context
  */
 void
-FreeGorderContext(GorderContext *ctx)
+FreeRabbitContext(GorderContext *ctx)
 {
 	int			i;
 
@@ -295,27 +129,41 @@ FreeGorderContext(GorderContext *ctx)
 			{
 				if (ctx->vertices[i].outNeighbors)
 					pfree(ctx->vertices[i].outNeighbors);
-				if (ctx->vertices[i].outDistances)
-					pfree(ctx->vertices[i].outDistances);
-				if (ctx->vertices[i].inNeighbors)
-					pfree(ctx->vertices[i].inNeighbors);
 			}
 			pfree(ctx->vertices);
 		}
+		if (ctx->edges)
+		{
+			for (i = 0; i < ctx->numVertices; i++)
+			{
+				if (ctx->edges[i])
+					pfree(ctx->edges[i]);
+			}
+			pfree(ctx->edges);
+		}
 		if (ctx->ordering)
 			pfree(ctx->ordering);
-		if (ctx->window)
-			pfree(ctx->window);
-		if (ctx->heap)
-			FreeUnitHeap(ctx->heap);
+		if (ctx->coms)
+			pfree(ctx->coms);
+		if (ctx->vs)
+			pfree(ctx->vs);
+		if (ctx->edgeCounts)
+			pfree(ctx->edgeCounts);
+		if (ctx->edgeCapacities)
+			pfree(ctx->edgeCapacities);
+		if (ctx->tops)
+			pfree(ctx->tops);
+		if (ctx->sortedVertices)
+			pfree(ctx->sortedVertices);
 		pfree(ctx);
 	}
 }
 
 /*
- * ExtractGraphStructure - Build Gorder graph from HNSW in-memory structure
+ * ExtractGraphStructure - Build graph from HNSW in-memory structure for Rabbit Order
  * 
- * Extract layer 0 connectivity and build in/out neighbor lists.
+ * Extract layer 0 connectivity and build edge lists.
+ * Unlike Gorder, we don't need in-neighbor lists - just edge lists with weights.
  */
 void
 ExtractGraphStructure(GorderContext *ctx)
@@ -324,685 +172,604 @@ ExtractGraphStructure(GorderContext *ctx)
 	char	   *base = buildstate->hnswarea;
 	HnswElement element;
 	int			idx = 0;
-	int			i,
-				j;
-	int		   *inDegrees;
-	int		  **inNeighborLists;
-	int		   *inNeighborCounts;
+	int			i, j;
+	double		totalWeight = 0.0;
+	HTAB	   *elementToIdx;
+	HASHCTL		hashctl;
+	
+	typedef struct {
+		HnswElement element;
+		int			idx;
+	} ElementIdxEntry;
 
-	elog(DEBUG1, "Gorder: Extracting graph structure from HNSW (layer 0)");
+	elog(DEBUG1, "Rabbit Order: Extracting graph structure from HNSW (layer 0)");
 
-	/* First pass: Store elements and extract out-neighbors */
+	/* Build element-to-index hash table for O(1) lookup */
+	memset(&hashctl, 0, sizeof(hashctl));
+	hashctl.keysize = sizeof(HnswElement);
+	hashctl.entrysize = sizeof(ElementIdxEntry);
+	hashctl.hcxt = CurrentMemoryContext;
+	elementToIdx = hash_create("element_idx_map", ctx->numVertices,
+							   &hashctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+
+	/* First pass: Store elements, count neighbors, and pre-allocate edge arrays */
 	for (element = HnswPtrAccess(base, buildstate->graph->head); 
 		 element != NULL; 
 		 element = HnswPtrAccess(base, element->next))
 	{
 		GorderVertex *v = &ctx->vertices[idx];
 		HnswNeighborArray *neighbors;
+		ElementIdxEntry *entry;
+		bool		found;
+		int			capacity;
 
 		v->element = element;
 		v->visited = false;
 		v->newId = -1;
 
-		/* Get layer 0 neighbors (out-neighbors in directed graph view) */
+		/* Get layer 0 neighbors */
 		neighbors = HnswGetNeighbors(base, element, 0);
-
 		v->outDegree = neighbors->length;
+
+		/* Allocate out-neighbors array for ApplyReordering compatibility */
 		if (v->outDegree > 0)
 		{
 			v->outNeighbors = (int *) palloc(sizeof(int) * v->outDegree);
-			v->outDistances = (float *) palloc(sizeof(float) * v->outDegree);
-			/* Store neighbor indices - we'll resolve them in second pass */
 			for (i = 0; i < v->outDegree; i++)
-			{
-				v->outNeighbors[i] = -1;	/* Placeholder */
-				v->outDistances[i] = 0.0f;
-			}
+				v->outNeighbors[i] = -1;  /* Placeholder */
+			
+			/* Pre-allocate edge array with capacity for this vertex */
+			capacity = v->outDegree * 2;  /* Extra space for unite() */
+			ctx->edges[idx] = (RabbitEdge *) palloc(sizeof(RabbitEdge) * capacity);
+			ctx->edgeCapacities[idx] = capacity;
 		}
 		else
 		{
 			v->outNeighbors = NULL;
-			v->outDistances = NULL;
+			ctx->edges[idx] = NULL;
+			ctx->edgeCapacities[idx] = 0;
 		}
+
+		/* Insert element into hash table */
+		entry = hash_search(elementToIdx, &element, HASH_ENTER, &found);
+		entry->idx = idx;
 
 		idx++;
 	}
 
-	/* Build element-to-index mapping for neighbor resolution */
-	inDegrees = (int *) palloc0(sizeof(int) * ctx->numVertices);
-	inNeighborLists = (int **) palloc0(sizeof(int *) * ctx->numVertices);
-	inNeighborCounts = (int *) palloc0(sizeof(int) * ctx->numVertices);
-
-	/* Build element-to-index hash table for O(1) lookup */
-	{
-		HTAB	   *elementToIdx;
-		HASHCTL		hashctl;
-		typedef struct {
-			HnswElement element;
-			int			idx;
-		} ElementIdxEntry;
-
-		memset(&hashctl, 0, sizeof(hashctl));
-		hashctl.keysize = sizeof(HnswElement);
-		hashctl.entrysize = sizeof(ElementIdxEntry);
-		hashctl.hcxt = CurrentMemoryContext;
-		elementToIdx = hash_create("element_idx_map", ctx->numVertices,
-								   &hashctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
-
-		/* Insert all elements into hash table */
-		for (i = 0; i < ctx->numVertices; i++)
-		{
-			ElementIdxEntry *entry;
-			bool		found;
-
-			entry = hash_search(elementToIdx, &ctx->vertices[i].element, HASH_ENTER, &found);
-			entry->idx = i;
-		}
-
-		/* Second pass: Resolve neighbor indices using O(1) hash lookup */
-		/* NOTE: NOT parallelized - hash_search is NOT thread-safe */
-		for (i = 0; i < ctx->numVertices; i++)
-		{
-			GorderVertex *v = &ctx->vertices[i];
-			HnswNeighborArray *neighbors = HnswGetNeighbors(base, v->element, 0);
-
-			for (j = 0; j < neighbors->length; j++)
-			{
-				HnswCandidate *neighbor = &neighbors->items[j];
-				HnswElement neighborElement = HnswPtrAccess(base, neighbor->element);
-				ElementIdxEntry *entry;
-
-				/* O(1) hash lookup instead of O(N) linear search */
-				entry = hash_search(elementToIdx, &neighborElement, HASH_FIND, NULL);
-				if (entry != NULL)
-				{
-					v->outNeighbors[j] = entry->idx;
-					/* Store distance for RNG pruning */
-					v->outDistances[j] = neighbor->distance;
-					inDegrees[entry->idx]++;
-				}
-			}
-		}
-
-		/* Destroy hash table */
-		hash_destroy(elementToIdx);
-	}
-
-	/* Allocate in-neighbor arrays */
-	for (i = 0; i < ctx->numVertices; i++)
-	{
-		if (inDegrees[i] > 0)
-			inNeighborLists[i] = (int *) palloc(sizeof(int) * inDegrees[i]);
-	}
-
-	/* Third pass: Fill in-neighbor arrays */
-	/* Parallelize with atomic counters for thread safety */
-	#pragma omp parallel for schedule(dynamic, 64) private(j)
+	/* Second pass: Resolve neighbor indices and build Rabbit edge lists (single-threaded for hash safety) */
 	for (i = 0; i < ctx->numVertices; i++)
 	{
 		GorderVertex *v = &ctx->vertices[i];
+		HnswNeighborArray *neighbors = HnswGetNeighbors(base, v->element, 0);
+		float vertexStrength = 0.0f;
+		int edgeCount = 0;
+		RabbitEdge *edges = ctx->edges[i];
 
-		for (j = 0; j < v->outDegree; j++)
+		for (j = 0; j < neighbors->length; j++)
 		{
-			int			neighborIdx = v->outNeighbors[j];
+			HnswCandidate *neighbor = &neighbors->items[j];
+			HnswElement neighborElement = HnswPtrAccess(base, neighbor->element);
+			ElementIdxEntry *entry;
 
-			if (neighborIdx >= 0)
+			entry = hash_search(elementToIdx, &neighborElement, HASH_FIND, NULL);
+
+			if (entry != NULL)
 			{
-				int pos;
-				/* Atomic fetch-and-add to get unique position */
-				#pragma omp atomic capture
-				pos = inNeighborCounts[neighborIdx]++;
+				/* Store resolved neighbor index */
+				v->outNeighbors[j] = entry->idx;
 				
-				inNeighborLists[neighborIdx][pos] = i;
+				/* Add edge with weight 1.0 (unweighted HNSW) */
+				if (edges != NULL)
+				{
+					edges[edgeCount].target = (uint32_t) entry->idx;
+					edges[edgeCount].weight = 1.0f;
+					edgeCount++;
+				}
+				vertexStrength += 1.0f;
 			}
 		}
+
+		ctx->edgeCounts[i] = edgeCount;
+		ctx->vs[i].str = vertexStrength;
+		totalWeight += vertexStrength;
 	}
 
-	/* Copy in-neighbor arrays to vertices */
-	for (i = 0; i < ctx->numVertices; i++)
-	{
-		ctx->vertices[i].inDegree = inDegrees[i];
-		ctx->vertices[i].inNeighbors = inNeighborLists[i];
-	}
+	ctx->tot_wgt = totalWeight;
 
-	pfree(inDegrees);
-	pfree(inNeighborLists);
-	pfree(inNeighborCounts);
+	/* Destroy hash table */
+	hash_destroy(elementToIdx);
 
-	elog(DEBUG1, "Gorder: Graph extraction complete");
+	elog(DEBUG1, "Rabbit Order: Graph extraction complete, total weight: %.0f", ctx->tot_wgt);
 }
 
 /*
- * ApplyRNGPruning - Apply Relative Neighborhood Graph pruning to graph
- *
- * For each edge (u, v) with distance d_uv, check if there exists a 
- * witness node w such that:
- *   d(u, w) < d_uv AND d(w, v) < d_uv
- *
- * If such a witness exists, the edge is redundant and can be pruned.
- * This preserves the RNG property: only edges without a "shortcut" remain.
- *
- * After pruning, we rebuild the in-neighbor arrays to reflect the changes.
+ * TraceCom - Trace community representative with path compression
+ * 
+ * Returns the current community representative for vertex v.
+ * Updates coms[v] for faster future lookups (path compression).
+ */
+uint32_t
+TraceCom(uint32_t v, GorderContext *ctx)
+{
+	uint32_t com = v;
+	
+	/* Find root of community */
+	while (ctx->coms[com] != com)
+		com = ctx->coms[com];
+	
+	/* Path compression: update v's community pointer if changed */
+	if (v != com && ctx->coms[v] != com)
+		ctx->coms[v] = com;
+	
+	return com;
+}
+
+/*
+ * CompactEdges - Merge duplicate edges (same target) by summing weights
+ * 
+ * Sorts edges by target and combines edges with same target.
+ * Modifies edges array in place and updates count.
  */
 void
-ApplyRNGPruning(GorderContext *ctx)
+CompactEdges(RabbitEdge *edges, int *count)
 {
-	HnswBuildState *buildstate = ctx->buildstate;
-	char	   *base = buildstate->hnswarea;
-	HnswSupport *support = &buildstate->support;
-	int			totalPruned = 0;
-	int			i, j, k;
-	int		   *newInDegrees;
-	int		  **newInNeighborLists;
-	int		   *newInNeighborCounts;
-
-	elog(DEBUG1, "Gorder: Applying RNG pruning to graph");
-
-	/* NOTE: This loop is NOT parallelized because FunctionCall2Coll is not thread-safe */
-	for (i = 0; i < ctx->numVertices; i++)
-	{
-		GorderVertex *u = &ctx->vertices[i];
-
-		/* For each neighbor v of u */
-		for (j = 0; j < u->outDegree; j++)
-		{
-			int vIdx = u->outNeighbors[j];
-			float d_uv;
-			bool hasWitness = false;
-			Datum vValue;
-
-			if (vIdx < 0)
-				continue;  /* Already pruned or invalid */
-
-			d_uv = u->outDistances[j];
-			vValue = HnswGetValue(base, ctx->vertices[vIdx].element);  /* Pre-load vValue */
-
-			/* Check all other neighbors w of u as potential witnesses */
-			for (k = 0; k < u->outDegree; k++)
-			{
-				int wIdx = u->outNeighbors[k];
-				float d_uw, d_wv;
-				GorderVertex *w;
-				Datum wValue;
-
-				if (k == j || wIdx < 0)
-					continue;
-
-				d_uw = u->outDistances[k];
-
-				/* First check: d(u,w) < d(u,v) */
-				if (d_uw >= d_uv)
-					continue;
-
-				/* Now compute d(w,v) using the distance function */
-				w = &ctx->vertices[wIdx];
-				wValue = HnswGetValue(base, w->element);
-				/* vValue already pre-loaded above to avoid redundant HnswGetValue calls */
-
-				d_wv = DatumGetFloat8(FunctionCall2Coll(support->procinfo,
-														support->collation,
-														wValue, vValue));
-
-				/* Second check: d(w,v) < d(u,v) */
-				if (d_wv < d_uv)
-				{
-					hasWitness = true;
-					break;
-				}
-			}
-
-			/* If witness found, prune this edge */
-			if (hasWitness)
-			{
-				u->outNeighbors[j] = -1;
-				totalPruned++;
-			}
-		}
-	}
-
-	elog(DEBUG1, "Gorder: RNG pruning removed %d edges", totalPruned);
-
-	/* Rebuild in-neighbor arrays after pruning */
-	newInDegrees = (int *) palloc0(sizeof(int) * ctx->numVertices);
-	newInNeighborLists = (int **) palloc0(sizeof(int *) * ctx->numVertices);
-	newInNeighborCounts = (int *) palloc0(sizeof(int) * ctx->numVertices);
-
-	/* First pass: count new in-degrees */
-	for (i = 0; i < ctx->numVertices; i++)
-	{
-		GorderVertex *v = &ctx->vertices[i];
-		for (j = 0; j < v->outDegree; j++)
-		{
-			int neighborIdx = v->outNeighbors[j];
-			if (neighborIdx >= 0)
-				newInDegrees[neighborIdx]++;
-		}
-	}
-
-	/* Allocate new in-neighbor arrays */
-	for (i = 0; i < ctx->numVertices; i++)
-	{
-		/* Free old in-neighbor array */
-		if (ctx->vertices[i].inNeighbors)
-			pfree(ctx->vertices[i].inNeighbors);
-
-		if (newInDegrees[i] > 0)
-			newInNeighborLists[i] = (int *) palloc(sizeof(int) * newInDegrees[i]);
-		else
-			newInNeighborLists[i] = NULL;
-	}
-
-	/* Second pass: fill new in-neighbor arrays */
-	for (i = 0; i < ctx->numVertices; i++)
-	{
-		GorderVertex *v = &ctx->vertices[i];
-		for (j = 0; j < v->outDegree; j++)
-		{
-			int neighborIdx = v->outNeighbors[j];
-			if (neighborIdx >= 0)
-			{
-				int pos = newInNeighborCounts[neighborIdx]++;
-				newInNeighborLists[neighborIdx][pos] = i;
-			}
-		}
-	}
-
-	/* Update vertices with new in-neighbor data */
-	for (i = 0; i < ctx->numVertices; i++)
-	{
-		ctx->vertices[i].inDegree = newInDegrees[i];
-		ctx->vertices[i].inNeighbors = newInNeighborLists[i];
-	}
-
-	pfree(newInDegrees);
-	pfree(newInNeighborLists);
-	pfree(newInNeighborCounts);
-
-	elog(DEBUG1, "Gorder: In-neighbor arrays rebuilt after RNG pruning");
-}
-
-/*
- * ComputeIntersectionCountScalar - Scalar fallback for intersection counting
- * 
- * Simple O(n*m) nested loop. Used when arrays are small or SIMD unavailable.
- */
-int
-ComputeIntersectionCountScalar(const int *arr1, int len1, const int *arr2, int len2)
-{
-	int count = 0;
-	int i, j;
-
-	for (i = 0; i < len1; i++)
-	{
-		for (j = 0; j < len2; j++)
-		{
-			if (arr1[i] == arr2[j])
-			{
-				count++;
-				break;
-			}
-		}
-	}
-
-	return count;
-}
-
-/*
- * ComputeIntersectionCountAVX512 - AVX-512 optimized intersection counting
- * 
- * Uses 512-bit SIMD to compare 16 integers in parallel.
- * Provides even better throughput on supported CPUs.
- */
-int
-ComputeIntersectionCountAVX512(const int *arr1, int len1, const int *arr2, int len2)
-{
-    int total_count = 0;
-
-    #pragma omp parallel for reduction(+:total_count) schedule(dynamic, 1024)
-    for (int i = 0; i < len1; i++)
-    {
-        int target = arr1[i];
-        __m512i v_target = _mm512_set1_epi32(target);
-        int found = 0;
-        int j = 0;
-        int len2_aligned = len2 - (len2 % 16);
-
-        for (; j < len2_aligned; j += 16)
-        {
-            __m512i v_data = _mm512_loadu_si512((void*)&arr2[j]);
-            if (_mm512_cmpeq_epi32_mask(v_target, v_data))
-            {
-                found = 1;
-                break;
-            }
-        }
-
-        if (!found && j < len2)
-        {
-            int rem = len2 - j;
-            __mmask16 k = (1 << rem) - 1;
-            __m512i v_data = _mm512_maskz_loadu_epi32(k, &arr2[j]);
-            if (_mm512_cmpeq_epi32_mask(v_target, v_data) & k)
-            {
-                found = 1;
-            }
-        }
-
-        if (found) total_count++;
-    }
-
-    return total_count;
-}
-
-/*
- * ComputeSiblingScore - Compute sibling score between two vertices
- * 
- * S_s(u, v) = |N_in(u) ∩ N_in(v)|
- * 
- * Returns the number of common in-neighbors.
- * Uses SIMD optimization when available for arrays larger than threshold.
- */
-int
-ComputeSiblingScore(GorderContext *ctx, int u, int v)
-{
-	GorderVertex *vu = &ctx->vertices[u];
-	GorderVertex *vv = &ctx->vertices[v];
-
-	/* Empty arrays have no intersection */
-	if (vu->inDegree == 0 || vv->inDegree == 0)
-		return 0;
-
-	return ComputeIntersectionCountAVX512(vu->inNeighbors, vu->inDegree,
-										  vv->inNeighbors, vv->inDegree);
-}
-
-/*
- * ComputeNeighborScore - Compute neighbor score between two vertices
- *
- * Enhanced scoring for better cache locality:
- * - Mutual edge: score = 3 (increased from 2 for stronger preference)
- * - Single directed edge: score = 1
- * - No edge: score = 0
- *
- * The higher mutual edge weight prioritizes strongly connected components,
- * improving graph locality and reducing cache misses during search.
- */
-int
-ComputeNeighborScore(GorderContext *ctx, int u, int v)
-{
-	GorderVertex *vu = &ctx->vertices[u];
-	GorderVertex *vv = &ctx->vertices[v];
-	bool		uToV = false;
-	bool		vToU = false;
+	int			n = *count;
+	int			writeIdx = 0;
 	int			i;
 
-	/* Check if u -> v */
-	for (i = 0; i < vu->outDegree; i++)
+	if (n <= 1)
+		return;
+
+	/* Sort by target vertex */
+	qsort(edges, n, sizeof(RabbitEdge), CompareEdgesByTarget);
+
+	/* Merge consecutive edges with same target */
+	for (i = 1; i < n; i++)
 	{
-		if (vu->outNeighbors[i] == v)
+		if (edges[i].target == edges[writeIdx].target)
 		{
-			uToV = true;
-			break;
+			/* Same target - accumulate weight */
+			edges[writeIdx].weight += edges[i].weight;
+		}
+		else
+		{
+			/* Different target - move to next position */
+			writeIdx++;
+			if (writeIdx != i)
+				edges[writeIdx] = edges[i];
 		}
 	}
 
-	/* Check if v -> u */
-	for (i = 0; i < vv->outDegree; i++)
-	{
-		if (vv->outNeighbors[i] == u)
-		{
-			vToU = true;
-			break;
-		}
-	}
-
-	if (uToV && vToU)
-		return 3;				/* Mutual edge - increased from 2 for stronger locality */
-	else if (uToV || vToU)
-		return 1;				/* Single directed edge */
-	else
-		return 0;
+	*count = writeIdx + 1;
 }
 
 /*
- * UpdateScoresForVertex - Update scores when vertex enters/leaves window
+ * RabbitUnite - Aggregate edges of vertex v and all merged members
  * 
- * operation: +1 when entering window, -1 when leaving window
- * 
- * This is the critical performance bottleneck. We optimize by:
- * 1. Using Unit Heap for O(1) score updates
- * 2. Filtering hub vertices (degree > sqrt(N)) to avoid O(N^2) explosion
- * 3. Only updating unvisited vertices
+ * Collects edges from v and all vertices in its child/sibling chain,
+ * maps targets to current community representatives, and compacts.
+ * nbrCapacity is the maximum capacity of the nbrs buffer.
  */
 void
-UpdateScoresForVertex(GorderContext *ctx, int centerIdx, int operation)
+RabbitUnite(uint32_t v, RabbitEdge *nbrs, int *nbrCount, int nbrCapacity, GorderContext *ctx)
 {
-	GorderVertex *center = &ctx->vertices[centerIdx];
-	int			i,
-				j;
-	int			neighborIdx,
-				siblingIdx;
-	int			score;
-	int			parentIdx;
-	bool		isMutual;
-	int			k;
-	GorderVertex *parent;
+	int			count = 0;
+	int			i;
+	uint32_t	w;
+	int			compactThreshold = nbrCapacity / 2;  /* Compact when buffer is half full */
 
-	/* 1. Update Neighbor Scores (S_n) */
-	/* 1a. For out-neighbors (and mutual) */
-	for (i = 0; i < center->outDegree; i++)
+	/* Helper: add edges from vertex u */
+	#define PUSH_EDGES(u) do { \
+		RabbitEdge *srcEdges = ctx->edges[u]; \
+		int srcCount = ctx->edgeCounts[u]; \
+		for (i = 0; i < srcCount; i++) { \
+			uint32_t targetCom = TraceCom(srcEdges[i].target, ctx); \
+			/* Skip self-loops */ \
+			if (targetCom != v) { \
+				/* Check buffer capacity */ \
+				if (count >= nbrCapacity - 1) { \
+					CompactEdges(nbrs, &count); \
+					if (count >= nbrCapacity - 1) { \
+						elog(WARNING, "Rabbit Order: Buffer overflow prevented at vertex %u", v); \
+						break; \
+					} \
+				} \
+				nbrs[count].target = targetCom; \
+				nbrs[count].weight = srcEdges[i].weight; \
+				count++; \
+			} \
+		} \
+		/* Periodic compaction to avoid buffer overflow */ \
+		if (count >= compactThreshold) { \
+			CompactEdges(nbrs, &count); \
+		} \
+	} while(0)
+
+	/* Add edges from v itself */
+	PUSH_EDGES(v);
+
+	/* Add edges from all children in the merge tree */
+	while (ctx->vs[v].united_child != ctx->vs[v].child)
 	{
-		neighborIdx = center->outNeighbors[i];
-		if (neighborIdx >= 0 && !ctx->vertices[neighborIdx].visited)
+		uint32_t c = ctx->vs[v].child;
+		
+		/* Traverse sibling chain from child c */
+		for (w = c; w != VMAX && w != ctx->vs[v].united_child; w = ctx->vs[w].sibling)
 		{
-			score = ComputeNeighborScore(ctx, centerIdx, neighborIdx);
-			if (operation > 0)
-				UnitHeapIncrement(ctx->heap, neighborIdx, score);
-			else
-				UnitHeapDecrement(ctx->heap, neighborIdx, score);
+			PUSH_EDGES(w);
+		}
+		
+		/* Mark children as processed */
+		ctx->vs[v].united_child = c;
+	}
+
+	#undef PUSH_EDGES
+
+	/* Final compaction */
+	CompactEdges(nbrs, &count);
+
+	/* Update v's edge list with compacted result */
+	if (count > ctx->edgeCapacities[v])
+	{
+		/* Need to reallocate */
+		if (ctx->edges[v])
+			pfree(ctx->edges[v]);
+		ctx->edges[v] = (RabbitEdge *) palloc(sizeof(RabbitEdge) * count);
+		ctx->edgeCapacities[v] = count;
+	}
+	memcpy(ctx->edges[v], nbrs, sizeof(RabbitEdge) * count);
+	ctx->edgeCounts[v] = count;
+
+	*nbrCount = count;
+}
+
+/*
+ * RabbitFindBest - Find the neighbor that maximizes modularity gain
+ * 
+ * Modularity gain formula:
+ *   ΔQ = e_uv - (str_v * str_u) / tot_wgt
+ * 
+ * Returns v itself if no neighbor improves modularity.
+ */
+uint32_t
+RabbitFindBest(uint32_t v, double vstr, GorderContext *ctx)
+{
+	double		dmax = 0.0;
+	uint32_t	best = v;
+	RabbitEdge *edges = ctx->edges[v];
+	int			edgeCount = ctx->edgeCounts[v];
+	int			i;
+
+	for (i = 0; i < edgeCount; i++)
+	{
+		uint32_t target = edges[i].target;
+		float weight = edges[i].weight;
+		double targetStr = (double) ctx->vs[target].str;
+		double d;
+
+		/* Skip if target is locked (str < 0) */
+		if (targetStr < 0.0)
+			continue;
+
+		/* Modularity gain */
+		d = (double) weight - (vstr * targetStr) / ctx->tot_wgt;
+
+		if (d > dmax)
+		{
+			dmax = d;
+			best = target;
 		}
 	}
 
-	/* 1b. For in-neighbors (parents) that are NOT out-neighbors (to avoid double counting) */
-	for (i = 0; i < center->inDegree; i++)
+	return best;
+}
+
+/*
+ * RabbitMerge - Attempt to merge vertex v into its best neighbor
+ * 
+ * Returns:
+ *   v    : v cannot be merged (no neighbor improves modularity) -> becomes top-level
+ *   other: v was merged into the returned vertex
+ * 
+ * Single-threaded version: no CAS/atomic operations needed.
+ */
+uint32_t
+RabbitMerge(uint32_t v, RabbitEdge *nbrs, int *nbrCount, int nbrCapacity, GorderContext *ctx)
+{
+	float		vstr;
+	uint32_t	u;
+	float		ustr;
+
+	/* Aggregate edges of v and its merged members */
+	RabbitUnite(v, nbrs, nbrCount, nbrCapacity, ctx);
+
+	/* Lock v by making str negative */
+	vstr = ctx->vs[v].str;
+	ctx->vs[v].str = -1.0f;
+
+	/* Check if new children were added after unite */
+	if (ctx->vs[v].child != ctx->vs[v].united_child)
 	{
-		parentIdx = center->inNeighbors[i];
+		RabbitUnite(v, nbrs, nbrCount, nbrCapacity, ctx);
+	}
 
-		if (parentIdx >= 0 && !ctx->vertices[parentIdx].visited)
+	/* Find best merge target */
+	u = RabbitFindBest(v, (double) vstr, ctx);
+
+	if (u == v)
+	{
+		/* No beneficial merge - v becomes top-level */
+		ctx->vs[v].str = vstr;  /* Unlock */
+		return v;
+	}
+
+	/* Check if target is available (not locked) */
+	ustr = ctx->vs[u].str;
+	if (ustr < 0.0f)
+	{
+		/* Target is locked - rollback and return v as top-level */
+		ctx->vs[v].str = vstr;
+		return v;
+	}
+
+	/* Merge v into u */
+	/* Set v's sibling to u's current child (will be processed in future unites) */
+	ctx->vs[v].sibling = ctx->vs[u].child;
+
+	/* Update u's strength and child pointer */
+	ctx->vs[u].str = ustr + vstr;
+	ctx->vs[u].child = v;
+
+	/* Update community mapping */
+	ctx->coms[v] = u;
+
+	return u;
+}
+
+/*
+ * RabbitAggregate - Main Rabbit Order aggregation loop
+ * 
+ * Sorts vertices by degree (ascending) and iteratively merges
+ * each vertex into its best neighbor based on modularity gain.
+ */
+void
+RabbitAggregate(GorderContext *ctx)
+{
+	VertexDegree *vertexDegrees;
+	RabbitEdge	*nbrBuffer;
+	int			nbrBufferSize;
+	int			i;
+	int			nbrCount;
+
+	elog(DEBUG1, "Rabbit Order: Starting aggregation for %d vertices", ctx->numVertices);
+
+	/* Allocate vertex-degree pairs for sorting */
+	vertexDegrees = (VertexDegree *) palloc(sizeof(VertexDegree) * ctx->numVertices);
+
+	/* Fill degree information with OpenMP parallel */
+	#pragma omp parallel for schedule(static)
+	for (i = 0; i < ctx->numVertices; i++)
+	{
+		vertexDegrees[i].vertex = (uint32_t) i;
+		vertexDegrees[i].degree = ctx->edgeCounts[i];
+	}
+
+	/* Sort by degree ascending (low-degree vertices first) */
+	qsort(vertexDegrees, ctx->numVertices, sizeof(VertexDegree), CompareByDegreeAsc);
+
+	/* Copy sorted order */
+	for (i = 0; i < ctx->numVertices; i++)
+	{
+		ctx->sortedVertices[i] = vertexDegrees[i].vertex;
+	}
+
+	pfree(vertexDegrees);
+
+	/* Allocate neighbor buffer for unite operations */
+	/* Size heuristic: increased to handle dense graphs and hub vertices */
+	nbrBufferSize = ctx->numVertices * 10;  /* Generous buffer for aggregation */
+	nbrBuffer = (RabbitEdge *) palloc(sizeof(RabbitEdge) * nbrBufferSize);
+
+	/* Main merge loop */
+	for (i = 0; i < ctx->numVertices; i++)
+	{
+		uint32_t v = ctx->sortedVertices[i];
+		uint32_t u;
+
+		/* Skip if already merged */
+		if (ctx->coms[v] != v)
+			continue;
+
+		/* Skip if already locked (shouldn't happen in single-threaded) */
+		if (ctx->vs[v].str < 0.0f)
+			continue;
+
+		/* Try to merge v into its best neighbor */
+		u = RabbitMerge(v, nbrBuffer, &nbrCount, nbrBufferSize, ctx);
+
+		if (u == v)
 		{
-			/* Check if mutual (already handled in 1a) */
-			isMutual = false;
-
-			/* 
-			 * We iterate outNeighbors to check because it's usually small (M).
-			 * If this proves slow, we could use a visited flag or bitset,
-			 * but for typical HNSW usage M is small (16-64).
-			 */
-			for (k = 0; k < center->outDegree; k++)
+			/* v becomes top-level community */
+			if (ctx->numTops >= ctx->topsCapacity)
 			{
-				if (center->outNeighbors[k] == parentIdx)
-				{
-					isMutual = true;
-					break;
-				}
+				/* Expand tops array */
+				ctx->topsCapacity *= 2;
+				ctx->tops = (uint32_t *) repalloc(ctx->tops, 
+												   sizeof(uint32_t) * ctx->topsCapacity);
 			}
+			ctx->tops[ctx->numTops++] = v;
+		}
 
-			if (!isMutual)
-			{
-				/* Single directed edge parent -> center. Score is 1. */
-				if (operation > 0)
-					UnitHeapIncrement(ctx->heap, parentIdx, 1);
-				else
-					UnitHeapDecrement(ctx->heap, parentIdx, 1);
-			}
+		/* Progress logging */
+		if ((i + 1) % 50000 == 0)
+		{
+			elog(DEBUG1, "Rabbit Order: Processed %d / %d vertices (%.1f%%), %d top-level communities",
+				 i + 1, ctx->numVertices,
+				 100.0 * (i + 1) / ctx->numVertices,
+				 ctx->numTops);
 		}
 	}
 
-	/* 2. Update Sibling Scores (S_s) - with connectivity boost */
-	/* For each in-neighbor (parent) of center */
-	for (i = 0; i < center->inDegree; i++)
-	{
-		parentIdx = center->inNeighbors[i];
-		parent = &ctx->vertices[parentIdx];
+	pfree(nbrBuffer);
 
-		/* Hub filtering: Skip super-hub parents */
-		if (parent->outDegree > ctx->hubThreshold)
+	elog(DEBUG1, "Rabbit Order: Aggregation complete, %d top-level communities", ctx->numTops);
+}
+
+/*
+ * Helper: Add vertex and its lineal descendants to stack
+ * 
+ * Adds safety checks to prevent buffer overflow and invalid memory access.
+ */
+static void
+AddDescendants(uint32_t v, uint32_t *stack, int *stackSize, int stackCapacity, GorderContext *ctx)
+{
+	int depth = 0;
+	const int MAX_DEPTH = 10000;  /* Prevent infinite loops */
+	
+	while (v != VMAX)
+	{
+		/* Bounds check: prevent stack overflow */
+		if (*stackSize >= stackCapacity)
 		{
+			elog(WARNING, "Rabbit Order: Stack overflow prevented in AddDescendants");
+			break;
+		}
+		
+		/* Validate vertex ID */
+		if (v >= (uint32_t)ctx->numVertices)
+		{
+			elog(WARNING, "Rabbit Order: Invalid vertex ID %u in AddDescendants", v);
+			break;
+		}
+		
+		/* Depth check: prevent infinite loops from cycles */
+		if (++depth > MAX_DEPTH)
+		{
+			elog(WARNING, "Rabbit Order: Max depth exceeded in AddDescendants, possible cycle");
+			break;
+		}
+		
+		stack[(*stackSize)++] = v;
+		v = ctx->vs[v].child;
+	}
+}
+
+/*
+ * RabbitComputePerm - Generate final ordering from dendrogram
+ * 
+ * Uses DFS traversal of the merge tree to produce vertex ordering.
+ * Vertices in the same community are placed contiguously.
+ */
+void
+RabbitComputePerm(GorderContext *ctx)
+{
+	int		   *comOffsets;
+	int		   *comSizes;
+	uint32_t   *stack;
+	int			stackSize;
+	int			comId;
+	int			i;
+	int		   *vertexToCom;
+	int		   *localPerm;
+
+	elog(DEBUG1, "Rabbit Order: Computing final permutation from %d top-level communities",
+		 ctx->numTops);
+
+	/* Edge case: no top-level communities */
+	if (ctx->numTops == 0)
+	{
+		elog(WARNING, "Rabbit Order: No top-level communities found");
+		return;
+	}
+
+	/* Allocate workspace */
+	comOffsets = (int *) palloc0(sizeof(int) * (ctx->numTops + 1));
+	comSizes = (int *) palloc0(sizeof(int) * ctx->numTops);
+	vertexToCom = (int *) palloc(sizeof(int) * ctx->numVertices);
+	localPerm = (int *) palloc(sizeof(int) * ctx->numVertices);
+	/* Allocate larger stack: need space for both children and siblings */
+	stack = (uint32_t *) palloc(sizeof(uint32_t) * ctx->numVertices * 2);
+
+	/* Process each top-level community */
+	int stackCapacity = ctx->numVertices * 2;
+	for (comId = 0; comId < ctx->numTops; comId++)
+	{
+		uint32_t top = ctx->tops[comId];
+		int		 localId = 0;
+
+		/* Validate top vertex ID */
+		if (top >= (uint32_t)ctx->numVertices)
+		{
+			elog(WARNING, "Rabbit Order: Invalid top vertex %u, skipping", top);
 			continue;
 		}
 
-		/* Connectivity boost: weight by parent's importance
-		 * Parents with higher out-degree are more important connectors.
-		 * Use log scaling to give reasonable boost without overwhelming.
-		 * Example: parent outDegree=4->1, 16->2, 64->3, 256->4
-		 */
-		int boostScore = (int)(log2((double)parent->outDegree + 1.0));
+		stackSize = 0;
+		AddDescendants(top, stack, &stackSize, stackCapacity, ctx);
 
-		/* For each sibling (other out-neighbor of parent) */
-		for (j = 0; j < parent->outDegree; j++)
+		while (stackSize > 0)
 		{
-			siblingIdx = parent->outNeighbors[j];
+			uint32_t v = stack[--stackSize];
 
-			if (siblingIdx != centerIdx && siblingIdx >= 0 &&
-				!ctx->vertices[siblingIdx].visited)
+			/* Validate vertex ID before array access */
+			if (v >= (uint32_t)ctx->numVertices)
 			{
-				/* Add connectivity-boosted score for each shared parent */
-				if (operation > 0)
-					UnitHeapIncrement(ctx->heap, siblingIdx, boostScore);
-				else
-					UnitHeapDecrement(ctx->heap, siblingIdx, boostScore);
-			}
-		}
-	}
-}
-
-/*
- * ComputeGorderOrdering - Execute the Gorder algorithm
- * 
- * Greedy algorithm with sliding window:
- * 1. Start with highest degree vertex
- * 2. Maintain window of W most recent vertices
- * 3. At each step, select unvisited vertex with highest score relative to window
- * 4. Update scores as window slides
- */
-void
-ComputeGorderOrdering(GorderContext *ctx)
-{
-	int			i;
-	int			startVertex = 0;
-	int			maxDegree = -1;
-	int			currentVertex;
-	int			windowSize = 0;
-
-	elog(DEBUG1, "Gorder: Computing ordering with window size %d", ctx->windowSize);
-
-	/* Initialize heap with degree-aware initial scoring */
-	ctx->heap = CreateUnitHeap(ctx->numVertices, GORDER_MAX_SCORE);
-
-	/* Initialize vertex scores based on degree for better starting point.
-	 * High-degree vertices get higher initial scores to prioritize them.
-	 * Use logarithmic scaling to avoid overwhelming dynamic updates.
-	 */
-	for (i = 0; i < ctx->numVertices; i++)
-	{
-		int degree = ctx->vertices[i].outDegree + ctx->vertices[i].inDegree;
-		if (degree > 0)
-		{
-			/* Logarithmic scaling: score ~ log2(degree + 1)
-			 * This gives reasonable boost to high-degree vertices
-			 * while preserving the dynamic nature of the algorithm.
-			 * Example: degree=1->1, degree=16->4, degree=64->6, degree=256->8
-			 */
-			int initialScore = (int)(log2((double)degree + 1.0) * 2.0);
-			UnitHeapIncrement(ctx->heap, i, initialScore);
-		}
-	}
-
-	/* Find starting vertex: highest degree vertex */
-	for (i = 0; i < ctx->numVertices; i++)
-	{
-		int			degree = ctx->vertices[i].outDegree + ctx->vertices[i].inDegree;
-
-		if (degree > maxDegree)
-		{
-			maxDegree = degree;
-			startVertex = i;
-		}
-	}
-
-	/* Bootstrap: Add start vertex to ordering */
-	ctx->vertices[startVertex].visited = true;
-	ctx->ordering[ctx->orderingSize++] = startVertex;
-	ctx->window[windowSize++] = startVertex;
-	UnitHeapRemove(ctx->heap, startVertex);
-
-	/* Apply initial influence */
-	UpdateScoresForVertex(ctx, startVertex, +1);
-
-	elog(DEBUG1, "Gorder: Started with vertex %d (degree %d)", startVertex, maxDegree);
-
-	/* Main greedy loop */
-	while (ctx->orderingSize < ctx->numVertices)
-	{
-		/* Maintain window constraint */
-		if (windowSize >= ctx->windowSize)
-		{
-			int			leavingVertex = ctx->window[ctx->windowHead];
-
-			/* Remove influence of leaving vertex */
-			UpdateScoresForVertex(ctx, leavingVertex, -1);
-
-			ctx->windowHead = (ctx->windowHead + 1) % ctx->windowSize;
-			windowSize--;
-		}
-
-		/* Select best candidate */
-		currentVertex = UnitHeapExtractMax(ctx->heap);
-
-		/* Handle disconnected components: jump to unvisited vertex */
-		if (currentVertex < 0)
-		{
-			/* Find first unvisited vertex */
-			for (i = 0; i < ctx->numVertices; i++)
-			{
-				if (!ctx->vertices[i].visited)
-				{
-					currentVertex = i;
-					UnitHeapRemove(ctx->heap, currentVertex);
-					elog(DEBUG1, "Gorder: Jumping to disconnected component at vertex %d", i);
-					break;
-				}
+				elog(WARNING, "Rabbit Order: Invalid vertex %u in stack, skipping", v);
+				continue;
 			}
 
-			if (currentVertex < 0)
-				break;			/* Should not happen */
+			vertexToCom[v] = comId;
+			localPerm[v] = localId++;
+
+			/* Add siblings' descendants */
+			if (ctx->vs[v].sibling != VMAX)
+			{
+				AddDescendants(ctx->vs[v].sibling, stack, &stackSize, stackCapacity, ctx);
+			}
 		}
 
-		/* Commit selection */
-		ctx->vertices[currentVertex].visited = true;
-		ctx->ordering[ctx->orderingSize++] = currentVertex;
-		ctx->window[(ctx->windowHead + windowSize) % ctx->windowSize] = currentVertex;
-		windowSize++;
-
-		/* Apply influence of new vertex */
-		UpdateScoresForVertex(ctx, currentVertex, +1);
-
-		/* Progress logging */
-		if (ctx->orderingSize % 10000 == 0)
-		{
-			elog(DEBUG1, "Gorder: Processed %d / %d vertices (%.1f%%)",
-				 ctx->orderingSize, ctx->numVertices,
-				 100.0 * ctx->orderingSize / ctx->numVertices);
-		}
+		comSizes[comId] = localId;
 	}
 
-	elog(DEBUG1, "Gorder: Ordering computation complete");
+	/* Compute prefix sums for community offsets */
+	comOffsets[0] = 0;
+	for (i = 0; i < ctx->numTops; i++)
+	{
+		comOffsets[i + 1] = comOffsets[i] + comSizes[i];
+	}
+
+	/* Verify total count */
+	if (comOffsets[ctx->numTops] != ctx->numVertices)
+	{
+		elog(WARNING, "Rabbit Order: Vertex count mismatch: %d vs %d",
+			 comOffsets[ctx->numTops], ctx->numVertices);
+	}
+
+	/* Generate final ordering with global positions */
+	#pragma omp parallel for schedule(static)
+	for (i = 0; i < ctx->numVertices; i++)
+	{
+		int globalPos = comOffsets[vertexToCom[i]] + localPerm[i];
+		ctx->ordering[globalPos] = i;
+	}
+
+	ctx->orderingSize = ctx->numVertices;
+
+	/* Cleanup */
+	pfree(comOffsets);
+	pfree(comSizes);
+	pfree(vertexToCom);
+	pfree(localPerm);
+	pfree(stack);
+
+	elog(DEBUG1, "Rabbit Order: Permutation computation complete");
 }
 
 /*
  * ApplyReordering - Apply computed ordering to HNSW structure
  * 
- * Reorders the element linked list based on Gorder ordering.
+ * Reorders the element linked list based on Rabbit Order ordering.
  * This happens BEFORE CreateGraphPages(), so elements will be written
  * to disk in the optimal order for cache locality.
  */
@@ -1017,9 +784,9 @@ ApplyReordering(GorderContext *ctx)
 	HnswElement lastElem;
 	HnswElement firstElem;
 
-	elog(DEBUG1, "Gorder: Applying reordering by rebuilding element linked list");
+	elog(DEBUG1, "Rabbit Order: Applying reordering by rebuilding element linked list");
 
-	/* Rebuild linked list in Gorder order */
+	/* Rebuild linked list in new order */
 	for (i = 0; i < ctx->orderingSize - 1; i++)
 	{
 		int			currentIdx = ctx->ordering[i];
@@ -1042,27 +809,26 @@ ApplyReordering(GorderContext *ctx)
 	firstElem = ctx->vertices[firstIdx].element;
 	HnswPtrStore(base, buildstate->graph->head, firstElem);
 
-	elog(DEBUG1, "Gorder: Linked list reordered, %d elements will be written in optimal order",
+	elog(DEBUG1, "Rabbit Order: Linked list reordered, %d elements will be written in optimal order",
 		 ctx->orderingSize);
 }
 
 /*
- * HnswGorderReorder - Main entry point for Gorder reordering
+ * HnswGorderReorder - Main entry point for graph reordering
  * 
- * Called from FlushPages() after CreateGraphPages() but before WriteNeighborTuples().
+ * Uses Rabbit Order algorithm for O(N log N) community-based reordering.
+ * Called from FlushPages() before CreateGraphPages().
  */
 bool
 HnswGorderReorder(HnswBuildState *buildstate)
 {
+	MemoryContext oldCtx;
+	MemoryContext rabbitCtx;
 	GorderContext *ctx;
-	int			windowSize;
-
-	/* Get window size from index options */
-	windowSize = HnswGetGorderWindowSize(buildstate->index);
 
 #ifdef HNSW_DISABLE_GORDER
 	{
-		elog(DEBUG1, "Gorder: Reordering disabled at compile time");
+		elog(DEBUG1, "Rabbit Order: Reordering disabled at compile time");
 		return false;
 	}
 #endif
@@ -1070,49 +836,61 @@ HnswGorderReorder(HnswBuildState *buildstate)
 	/* Safety check: Only reorder if graph is in memory and not yet flushed */
 	if (buildstate->graph->flushed)
 	{
-		elog(WARNING, "Gorder: Cannot reorder already flushed graph");
+		elog(WARNING, "Rabbit Order: Cannot reorder already flushed graph");
 		return false;
 	}
 
-	elog(DEBUG1, "Gorder: Starting HNSW graph reordering with window size %d", windowSize);
+	elog(DEBUG1, "Rabbit Order: Starting HNSW graph reordering");
 
-	/* Initialize context */
-	ctx = InitGorderContext(buildstate, windowSize);
+	/* Create dedicated memory context for Rabbit Order */
+	rabbitCtx = AllocSetContextCreate(
+		CurrentMemoryContext,
+		"Rabbit Order temporary context",
+		ALLOCSET_DEFAULT_SIZES);
 
-	if (ctx->numVertices == 0)
-	{
-		elog(DEBUG1, "Gorder: No vertices to reorder");
-		FreeGorderContext(ctx);
-		return false;
-	}
+	/* Switch to Rabbit context */
+	oldCtx = MemoryContextSwitchTo(rabbitCtx);
 
-	/* Extract graph structure from HNSW */
 	PG_TRY();
 	{
+		/* Initialize context */
+		ctx = InitRabbitContext(buildstate);
+
+		if (ctx->numVertices == 0)
+		{
+			elog(DEBUG1, "Rabbit Order: No vertices to reorder");
+			MemoryContextSwitchTo(oldCtx);
+			MemoryContextDelete(rabbitCtx);
+			return false;
+		}
+
+		/* Extract graph structure from HNSW */
 		ExtractGraphStructure(ctx);
 
-		/* Apply RNG pruning to remove redundant edges before Gorder */
-		ApplyRNGPruning(ctx);
+		/* Run Rabbit Order aggregation */
+		RabbitAggregate(ctx);
 
-		/* Compute Gorder ordering */
-		ComputeGorderOrdering(ctx);
+		/* Compute final permutation from dendrogram */
+		RabbitComputePerm(ctx);
 
 		/* Apply reordering to HNSW structure */
 		ApplyReordering(ctx);
 
-		elog(DEBUG1, "Gorder: Reordering completed successfully for %d vertices",
+		elog(DEBUG1, "Rabbit Order: Reordering completed successfully for %d vertices",
 			 ctx->numVertices);
 	}
 	PG_CATCH();
 	{
-		elog(WARNING, "Gorder: Reordering failed, falling back to original ordering");
-		FreeGorderContext(ctx);
+		elog(WARNING, "Rabbit Order: Reordering failed, falling back to original ordering");
+		MemoryContextSwitchTo(oldCtx);
+		MemoryContextDelete(rabbitCtx);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
 
-	/* Cleanup */
-	FreeGorderContext(ctx);
+	/* Switch back and cleanup - all memory freed at once */
+	MemoryContextSwitchTo(oldCtx);
+	MemoryContextDelete(rabbitCtx);
 
 	return true;
 }

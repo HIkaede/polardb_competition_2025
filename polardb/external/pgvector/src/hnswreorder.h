@@ -3,94 +3,97 @@
 
 #include "hnsw.h"
 
-#include <immintrin.h>
-
-/* SIMD-optimized neighbor intersection functions */
-int ComputeIntersectionCountAVX512(const int *arr1, int len1, const int *arr2, int len2);
+#include <stdint.h>
 
 /*
- * Gorder Algorithm Implementation for HNSW Graph Reordering
+ * Rabbit Order Algorithm Implementation for HNSW Graph Reordering
  * 
- * This module implements the Gorder (Graph Ordering) algorithm from SIGMOD 2016
- * to optimize cache locality in HNSW indexes by reordering vertices based on 
- * sibling and neighbor relationships.
+ * This module implements the Rabbit Order algorithm from SIGMOD 2016
+ * to optimize cache locality in HNSW indexes by community-based vertex reordering.
  * 
  * Key Concepts:
- * - Sibling Score: Number of common in-neighbors between two vertices
- * - Neighbor Score: Direct connectivity between vertices (1 or 2 for mutual edges)
- * - Sliding Window: Recent vertices in the ordering (cache simulation)
- * - Unit Heap: O(1) priority queue for score updates
+ * - Modularity Optimization: Merge vertices that maximize modularity gain
+ * - Hierarchical Clustering: Build a dendrogram by iterative merging
+ * - DFS Traversal: Generate final ordering from dendrogram traversal
+ * 
+ * Compared to Gorder:
+ * - Near-linear time complexity O(N log N) vs O(N * d^2)
+ * - Better scalability for large graphs (10M+ vertices)
+ * - Macro-level community detection vs micro-level sibling scoring
  */
 
 /* Configuration parameters */
-#define GORDER_DEFAULT_WINDOW_SIZE 5
-#define GORDER_HUB_THRESHOLD_FACTOR 1.2  /* sqrt(N) threshold for hub filtering */
-#define GORDER_MAX_SCORE 5000000  /* Maximum score for Unit Heap buckets (increased for enhanced scoring) */
+#define RABBIT_DEFAULT_WINDOW_SIZE 5    /* Keep for compatibility */
+#define GORDER_DEFAULT_WINDOW_SIZE RABBIT_DEFAULT_WINDOW_SIZE  /* Backward compatibility */
 
+/* Invalid vertex ID marker */
+#define VMAX UINT32_MAX
 
 /*
- * Unit Heap Node - represents a vertex in the priority queue
- * Organized in doubly-linked lists per score bucket for O(1) operations
+ * Rabbit Order Edge - (target vertex, edge weight)
  */
-typedef struct UnitHeapNode
+typedef struct RabbitEdge
 {
-	int vertexId;                    /* Index in the vertex array */
-	int score;                       /* Current accumulated score */
-	struct UnitHeapNode *prev;       /* Previous node in same bucket */
-	struct UnitHeapNode *next;       /* Next node in same bucket */
-	int bucketIdx;                   /* Current bucket index */
-} UnitHeapNode;
+	uint32_t	target;              /* Target vertex index */
+	float		weight;              /* Edge weight (1.0 for unweighted HNSW) */
+} RabbitEdge;
 
 /*
- * Unit Heap - bucket-based priority queue
- * Each bucket contains vertices with the same score
+ * Rabbit Order Vertex - vertex attributes for community detection
  */
-typedef struct UnitHeap
+typedef struct RabbitVertex
 {
-	UnitHeapNode **buckets;          /* Array of bucket heads */
-	int maxScore;                    /* Maximum score value */
-	int currentMaxScore;             /* Current highest non-empty bucket */
-	UnitHeapNode *nodes;             /* Array of all nodes */
-	int numNodes;                    /* Total number of nodes */
-} UnitHeap;
+	float		str;                 /* Community strength (sum of member weighted degrees) */
+	uint32_t	child;               /* Last vertex merged into this community */
+	uint32_t	sibling;             /* Next sibling in merge tree */
+	uint32_t	united_child;        /* Marker for already-processed children in unite() */
+} RabbitVertex;
 
 /*
- * Gorder Graph Representation
- * Extracted from HNSW in-memory structure
+ * Gorder Vertex - extracted HNSW graph vertex
+ * (Kept for compatibility with ApplyReordering)
  */
 typedef struct GorderVertex
 {
 	HnswElement element;             /* Original HNSW element */
-	int *outNeighbors;               /* Array of out-neighbor indices */
-	float *outDistances;             /* Array of distances to out-neighbors (for RNG pruning) */
-	int outDegree;                   /* Number of out-neighbors */
-	int *inNeighbors;                /* Array of in-neighbor indices */
-	int inDegree;                    /* Number of in-neighbors */
-	bool visited;                    /* Used during traversal */
-	int newId;                       /* New ID after reordering (-1 if not assigned) */
+	int		   *outNeighbors;        /* Array of out-neighbor indices */
+	int			outDegree;           /* Number of out-neighbors */
+	bool		visited;             /* Used during traversal (unused in Rabbit) */
+	int			newId;               /* New ID after reordering (-1 if not assigned) */
 } GorderVertex;
 
 /*
- * Gorder Context - state during reordering
+ * Gorder Context - state during reordering (now uses Rabbit Order algorithm)
  */
 typedef struct GorderContext
 {
-	GorderVertex *vertices;          /* Array of vertices */
-	int numVertices;                 /* Total vertices */
-	int *ordering;                   /* Output ordering (vertex indices) */
-	int orderingSize;                /* Current size of ordering */
-	int *window;                     /* Sliding window (vertex indices) */
-	int windowSize;                  /* Window size (W parameter) */
-	int windowHead;                  /* Current window head position */
-	UnitHeap *heap;                  /* Priority queue */
-	int hubThreshold;                /* Degree threshold for hub filtering */
+	/* HNSW graph data (shared) */
+	GorderVertex *vertices;          /* Array of vertices with HNSW elements */
+	int			numVertices;         /* Total vertices */
+	int		   *ordering;            /* Output ordering (vertex indices) */
+	int			orderingSize;        /* Current size of ordering */
 	HnswBuildState *buildstate;      /* Original build state */
+
+	/* Rabbit Order specific data */
+	uint32_t   *coms;                /* Vertex -> Community representative mapping */
+	RabbitVertex *vs;                /* Rabbit vertex attributes */
+	RabbitEdge **edges;              /* Dynamic adjacency lists */
+	int		   *edgeCounts;          /* Edge count per vertex */
+	int		   *edgeCapacities;      /* Edge array capacity per vertex */
+	double		tot_wgt;             /* Total edge weight in graph */
+	uint32_t   *tops;                /* Top-level community vertices */
+	int			numTops;             /* Number of top-level communities */
+	int			topsCapacity;        /* Capacity of tops array */
+
+	/* Sorting workspace */
+	uint32_t   *sortedVertices;      /* Vertices sorted by degree */
 } GorderContext;
 
 /*
- * Main Gorder reordering function
+ * Main reordering function (keeps name for compatibility)
  * 
  * Reorders HNSW elements in buildstate to optimize cache locality.
+ * Uses Rabbit Order algorithm instead of Gorder.
  * Only operates on layer 0 (base layer with most edges).
  * 
  * Returns: true on success, false on failure
@@ -98,30 +101,18 @@ typedef struct GorderContext
 bool HnswGorderReorder(HnswBuildState *buildstate);
 
 /*
- * Unit Heap operations
+ * Rabbit Order algorithm components
  */
-UnitHeap *CreateUnitHeap(int numNodes, int maxScore);
-void FreeUnitHeap(UnitHeap *heap);
-void UnitHeapIncrement(UnitHeap *heap, int vertexId, int delta);
-void UnitHeapDecrement(UnitHeap *heap, int vertexId, int delta);
-int UnitHeapExtractMax(UnitHeap *heap);
-void UnitHeapRemove(UnitHeap *heap, int vertexId);
-
-/*
- * Gorder algorithm components
- */
-GorderContext *InitGorderContext(HnswBuildState *buildstate, int windowSize);
-void FreeGorderContext(GorderContext *ctx);
+GorderContext *InitRabbitContext(HnswBuildState *buildstate);
+void FreeRabbitContext(GorderContext *ctx);
 void ExtractGraphStructure(GorderContext *ctx);
-void ApplyRNGPruning(GorderContext *ctx);
-void ComputeGorderOrdering(GorderContext *ctx);
+uint32_t TraceCom(uint32_t v, GorderContext *ctx);
+void CompactEdges(RabbitEdge *edges, int *count);
+void RabbitUnite(uint32_t v, RabbitEdge *nbrs, int *nbrCount, int nbrCapacity, GorderContext *ctx);
+uint32_t RabbitFindBest(uint32_t v, double vstr, GorderContext *ctx);
+uint32_t RabbitMerge(uint32_t v, RabbitEdge *nbrs, int *nbrCount, int nbrCapacity, GorderContext *ctx);
+void RabbitAggregate(GorderContext *ctx);
+void RabbitComputePerm(GorderContext *ctx);
 void ApplyReordering(GorderContext *ctx);
-int ComputeSiblingScore(GorderContext *ctx, int u, int v);
-int ComputeNeighborScore(GorderContext *ctx, int u, int v);
-int ComputeNeighborScore(GorderContext *ctx, int u, int v);
-void UpdateScoresForVertex(GorderContext *ctx, int vertexIdx, int operation);
-
-/* Scalar fallback for intersection computation */
-int ComputeIntersectionCountScalar(const int *arr1, int len1, const int *arr2, int len2);
 
 #endif   /* HNSWREORDER_H */
