@@ -730,18 +730,10 @@ int
 HnswHammingDistance(const uint64 *a, const uint64 *b, int dimBlocks)
 {
 	int			distance = 0;
-	int			i = 0;
 
-	for (; i + 3 < dimBlocks; i += 4)
-	{
-		distance += pg_popcount64(a[i] ^ b[i]);
-		distance += pg_popcount64(a[i + 1] ^ b[i + 1]);
-		distance += pg_popcount64(a[i + 2] ^ b[i + 2]);
-		distance += pg_popcount64(a[i + 3] ^ b[i + 3]);
-	}
-
-	for (; i < dimBlocks; i++)
-		distance += pg_popcount64(a[i] ^ b[i]);
+	/* Use builtin popcount to map to POPCNT for xor blocks. */
+	for (int i = 0; i < dimBlocks; i++)
+		distance += __builtin_popcountll(a[i] ^ b[i]);
 
 	return distance;
 }
