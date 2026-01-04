@@ -185,7 +185,7 @@ CreateGraphPages(HnswBuildState * buildstate)
 
 		/* Calculate sizes */
 		etupSize = HNSW_ELEMENT_TUPLE_SIZE(VARSIZE_ANY(valuePtr));
-		ntupSize = HNSW_NEIGHBOR_TUPLE_SIZE(element->level, buildstate->m);
+		ntupSize = HNSW_NEIGHBOR_TUPLE_SIZE(element->level, buildstate->m, buildstate->dimensions);
 		combinedSize = etupSize + ntupSize + sizeof(ItemIdData);
 
 		/* Initial size check */
@@ -263,7 +263,7 @@ WriteNeighborTuples(HnswBuildState * buildstate)
 		HnswElement element = HnswPtrAccess(base, iter);
 		Buffer		buf;
 		Page		page;
-		Size		ntupSize = HNSW_NEIGHBOR_TUPLE_SIZE(element->level, m);
+		Size		ntupSize = HNSW_NEIGHBOR_TUPLE_SIZE(element->level, m, buildstate->dimensions);
 
 		/* Update iterator */
 		iter = element->next;
@@ -279,7 +279,7 @@ WriteNeighborTuples(HnswBuildState * buildstate)
 		LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
 		page = BufferGetPage(buf);
 
-		HnswSetNeighborTuple(base, ntup, element, m);
+		HnswSetNeighborTuple(base, ntup, element, m, buildstate->dimensions, &buildstate->support);
 
 		if (!PageIndexTupleOverwrite(page, element->neighborOffno, (Item) ntup, ntupSize))
 			elog(ERROR, "failed to add index item to \"%s\"", RelationGetRelationName(index));
@@ -474,7 +474,7 @@ InsertTupleInMemory(HnswBuildState * buildstate, HnswElement element)
 	}
 
 	/* Find neighbors for element */
-	HnswFindElementNeighbors(base, element, entryPoint, NULL, support, m, efConstruction, false, buildstate->patience);
+	HnswFindElementNeighbors(base, element, entryPoint, NULL, support, m, buildstate->dimensions, efConstruction, false, buildstate->patience);
 
 	/* Update graph in memory */
 	UpdateGraphInMemory(support, element, m, entryPoint, buildstate);
@@ -747,7 +747,7 @@ InitBuildState(HnswBuildState * buildstate, Relation heap, Relation index, Index
 	InitGraph(&buildstate->graphData, NULL, (Size) maintenance_work_mem * 1024L);
 	buildstate->graph = &buildstate->graphData;
 	buildstate->ml = HnswGetMl(buildstate->m);
-	buildstate->maxLevel = HnswGetMaxLevel(buildstate->m);
+	buildstate->maxLevel = HnswGetMaxLevel(buildstate->m, buildstate->dimensions);
 
 	buildstate->graphCtx = GenerationContextCreate(CurrentMemoryContext,
 												   "Hnsw build graph context",

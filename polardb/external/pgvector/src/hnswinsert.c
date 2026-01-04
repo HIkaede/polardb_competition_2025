@@ -140,7 +140,7 @@ HnswInsertAppendPage(Relation index, Buffer *nbuf, Page *npage, GenericXLogState
  * Add to element and neighbor pages
  */
 static void
-AddElementOnDisk(Relation index, HnswElement e, int m, BlockNumber insertPage, BlockNumber *updatedInsertPage, bool building)
+AddElementOnDisk(Relation index, HnswElement e, int m, int dimensions, BlockNumber insertPage, BlockNumber *updatedInsertPage, bool building, HnswSupport *support)
 {
 	Buffer		buf;
 	Page		page;
@@ -163,10 +163,10 @@ AddElementOnDisk(Relation index, HnswElement e, int m, BlockNumber insertPage, B
 
 	/* Calculate sizes */
 	etupSize = HNSW_ELEMENT_TUPLE_SIZE(VARSIZE_ANY(HnswPtrAccess(base, e->value)));
-	ntupSize = HNSW_NEIGHBOR_TUPLE_SIZE(e->level, m);
+	ntupSize = HNSW_NEIGHBOR_TUPLE_SIZE(e->level, m, dimensions);
 	combinedSize = etupSize + ntupSize + sizeof(ItemIdData);
 	maxSize = HNSW_MAX_SIZE;
-	minCombinedSize = etupSize + HNSW_NEIGHBOR_TUPLE_SIZE(0, m) + sizeof(ItemIdData);
+	minCombinedSize = etupSize + HNSW_NEIGHBOR_TUPLE_SIZE(0, m, dimensions) + sizeof(ItemIdData);
 
 	/* Prepare element tuple */
 	etup = palloc0(etupSize);
@@ -174,7 +174,7 @@ AddElementOnDisk(Relation index, HnswElement e, int m, BlockNumber insertPage, B
 
 	/* Prepare neighbor tuple */
 	ntup = palloc0(ntupSize);
-	HnswSetNeighborTuple(base, ntup, e, m);
+	HnswSetNeighborTuple(base, ntup, e, m, dimensions, support);
 
 	/* Find a page (or two if needed) to insert the tuples */
 	for (;;)
@@ -354,7 +354,7 @@ HnswLoadNeighbors(HnswElement element, Relation index, int m, int lm, int lc)
 	HnswNeighborArray *neighbors = HnswInitNeighborArray(lm, NULL);
 	ItemPointerData indextids[HNSW_MAX_M * 2];
 
-	if (!HnswLoadNeighborTids(element, indextids, index, m, lm, lc))
+	if (!HnswLoadNeighborTids(element, indextids, NULL, 0, index, m, lm, lc))
 		return neighbors;
 
 	for (int i = 0; i < lm; i++)
@@ -469,7 +469,7 @@ ConnectionExists(HnswElement e, HnswNeighborTuple ntup, int startIdx, int lm)
  * Update neighbor
  */
 static void
-UpdateNeighborOnDisk(HnswElement element, HnswElement newElement, int idx, int m, int lm, int lc, Relation index, bool checkExisting, bool building)
+UpdateNeighborOnDisk(HnswElement element, HnswElement newElement, int idx, int m, int lm, int lc, Relation index, int dimensions, int dimBlocks, HnswSupport *support, bool checkExisting, bool building)
 {
 	Buffer		buf;
 	Page		page;
@@ -477,6 +477,7 @@ UpdateNeighborOnDisk(HnswElement element, HnswElement newElement, int idx, int m
 	HnswNeighborTuple ntup;
 	int			startIdx;
 	OffsetNumber offno = element->neighborOffno;
+	char		*base = NULL;
 
 	/* Register page */
 	buf = ReadBuffer(index, element->neighborPage);
@@ -521,9 +522,13 @@ UpdateNeighborOnDisk(HnswElement element, HnswElement newElement, int idx, int m
 	if (idx >= 0 && idx < ntup->count)
 	{
 		ItemPointer indextid = &ntup->indextids[idx];
+		uint64		*bqCode = dimBlocks > 0 ? HnswNeighborTupleGetBqCode(ntup, m, idx, dimBlocks) : NULL;
 
 		/* Update neighbor on the buffer */
 		ItemPointerSet(indextid, newElement->blkno, newElement->offno);
+
+		if (bqCode != NULL)
+			HnswVectorToBinarySignature(support, HnswGetValue(base, newElement), dimensions, bqCode, dimBlocks);
 
 		/* Commit */
 		if (building)
@@ -541,9 +546,10 @@ UpdateNeighborOnDisk(HnswElement element, HnswElement newElement, int idx, int m
  * Update neighbors
  */
 void
-HnswUpdateNeighborsOnDisk(Relation index, HnswSupport * support, HnswElement e, int m, bool checkExisting, bool building)
+HnswUpdateNeighborsOnDisk(Relation index, HnswSupport * support, HnswElement e, int m, int dimensions, bool checkExisting, bool building)
 {
 	char	   *base = NULL;
+	int			dimBlocks = HnswBqNumBlocks(dimensions);
 
 	/* Use separate memory context to improve performance for larger vectors */
 	MemoryContext updateCtx = GenerationContextCreate(CurrentMemoryContext,
@@ -570,7 +576,7 @@ HnswUpdateNeighborsOnDisk(Relation index, HnswSupport * support, HnswElement e, 
 			if (idx == -1)
 				continue;
 
-			UpdateNeighborOnDisk(neighborElement, e, idx, m, lm, lc, index, checkExisting, building);
+			UpdateNeighborOnDisk(neighborElement, e, idx, m, lm, lc, index, dimensions, dimBlocks, support, checkExisting, building);
 		}
 	}
 
@@ -664,7 +670,7 @@ FindDuplicateOnDisk(Relation index, HnswElement element, bool building)
  * Update graph on disk
  */
 static void
-UpdateGraphOnDisk(Relation index, HnswSupport * support, HnswElement element, int m, HnswElement entryPoint, bool building)
+UpdateGraphOnDisk(Relation index, HnswSupport * support, HnswElement element, int m, int dimensions, HnswElement entryPoint, bool building)
 {
 	BlockNumber newInsertPage = InvalidBlockNumber;
 
@@ -673,14 +679,14 @@ UpdateGraphOnDisk(Relation index, HnswSupport * support, HnswElement element, in
 		return;
 
 	/* Add element */
-	AddElementOnDisk(index, element, m, GetInsertPage(index), &newInsertPage, building);
+	AddElementOnDisk(index, element, m, dimensions, GetInsertPage(index), &newInsertPage, building, support);
 
 	/* Update insert page if needed */
 	if (BlockNumberIsValid(newInsertPage))
 		HnswUpdateMetaPage(index, 0, NULL, newInsertPage, MAIN_FORKNUM, building);
 
 	/* Update neighbors */
-	HnswUpdateNeighborsOnDisk(index, support, element, m, false, building);
+	HnswUpdateNeighborsOnDisk(index, support, element, m, dimensions, false, building);
 
 	/* Update entry point if needed */
 	if (entryPoint == NULL || element->level > entryPoint->level)
@@ -696,6 +702,7 @@ HnswInsertTupleOnDisk(Relation index, HnswSupport * support, Datum value, ItemPo
 	HnswElement entryPoint;
 	HnswElement element;
 	int			m;
+	int			dimensions;
 	int			efConstruction = HnswGetEfConstruction(index);
 	int			patience = HnswGetPatience(index);
 	LOCKMODE	lockmode = ShareLock;
@@ -709,10 +716,10 @@ HnswInsertTupleOnDisk(Relation index, HnswSupport * support, Datum value, ItemPo
 	LockPage(index, HNSW_UPDATE_LOCK, lockmode);
 
 	/* Get m and entry point */
-	HnswGetMetaPageInfo(index, &m, &entryPoint);
+	HnswGetMetaPageInfo(index, &m, &dimensions, &entryPoint);
 
 	/* Create an element */
-	element = HnswInitElement(base, heaptid, m, HnswGetMl(m), HnswGetMaxLevel(m), NULL);
+	element = HnswInitElement(base, heaptid, m, HnswGetMl(m), HnswGetMaxLevel(m, dimensions), NULL);
 
 	if (support->is_sq8)
 	{
@@ -766,10 +773,10 @@ HnswInsertTupleOnDisk(Relation index, HnswSupport * support, Datum value, ItemPo
 	}
 
 	/* Find neighbors for element */
-	HnswFindElementNeighbors(base, element, entryPoint, index, support, m, efConstruction, false, patience);
+	HnswFindElementNeighbors(base, element, entryPoint, index, support, m, dimensions, efConstruction, false, patience);
 
 	/* Update graph on disk */
-	UpdateGraphOnDisk(index, support, element, m, entryPoint, building);
+	UpdateGraphOnDisk(index, support, element, m, dimensions, entryPoint, building);
 
 	/* Release lock */
 	UnlockPage(index, HNSW_UPDATE_LOCK, lockmode);

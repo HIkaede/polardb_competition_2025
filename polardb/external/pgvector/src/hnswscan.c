@@ -20,16 +20,18 @@ GetScanItems(IndexScanDesc scan, Datum value)
 	List	   *ep;
 	List	   *w;
 	int			m;
+	int			dimensions;
 	HnswElement entryPoint;
 	char	   *base = NULL;
 	HnswQuery  *q = &so->q;
 	int			patience = HnswGetPatience(index);
 
 	/* Get m and entry point */
-	HnswGetMetaPageInfo(index, &m, &entryPoint);
+	HnswGetMetaPageInfo(index, &m, &dimensions, &entryPoint);
 
 	q->value = value;
 	so->m = m;
+	so->dimensions = dimensions;
 
 	if (entryPoint == NULL)
 		return NIL;
@@ -38,11 +40,11 @@ GetScanItems(IndexScanDesc scan, Datum value)
 
 	for (int lc = entryPoint->level; lc >= 1; lc--)
 	{
-		w = HnswSearchLayer(base, q, ep, 1, lc, index, support, m, false, NULL, NULL, NULL, true, NULL, patience);
+		w = HnswSearchLayer(base, q, ep, 1, lc, index, support, m, so->dimensions, false, NULL, NULL, NULL, true, NULL, patience);
 		ep = w;
 	}
 
-	return HnswSearchLayer(base, q, ep, hnsw_ef_search, 0, index, support, m, false, NULL, &so->v, hnsw_iterative_scan != HNSW_ITERATIVE_SCAN_OFF ? &so->discarded : NULL, true, &so->tuples, patience);
+	return HnswSearchLayer(base, q, ep, hnsw_ef_search, 0, index, support, m, so->dimensions, false, NULL, &so->v, hnsw_iterative_scan != HNSW_ITERATIVE_SCAN_OFF ? &so->discarded : NULL, true, &so->tuples, patience);
 }
 
 /*
@@ -74,7 +76,7 @@ ResumeScanItems(IndexScanDesc scan)
 		ep = lappend(ep, sc);
 	}
 
-	return HnswSearchLayer(base, &so->q, ep, batch_size, 0, index, &so->support, so->m, false, NULL, &so->v, &so->discarded, false, &so->tuples, patience);
+	return HnswSearchLayer(base, &so->q, ep, batch_size, 0, index, &so->support, so->m, so->dimensions, false, NULL, &so->v, &so->discarded, false, &so->tuples, patience);
 }
 
 /*
@@ -145,6 +147,7 @@ hnswbeginscan(Relation index, int nkeys, int norderbys)
 	/* Add 256 extra bytes to fill last block when close */
 	maxMemory = (double) work_mem * hnsw_scan_mem_multiplier * 1024.0 + 256;
 	so->maxMemory = Min(maxMemory, (double) SIZE_MAX);
+	so->dimensions = 0;
 
 	scan->opaque = so;
 
@@ -165,6 +168,7 @@ hnswrescan(IndexScanDesc scan, ScanKey keys, int nkeys, ScanKey orderbys, int no
 	so->discarded = NULL;
 	so->q_sq8 = NULL;		/* Reset cached quantized query vector */
 	so->tuples = 0;
+	so->dimensions = 0;
 	so->previousDistance = -get_float8_infinity();
 	MemoryContextReset(so->tmpCtx);
 

@@ -6,8 +6,10 @@
 #include "catalog/pg_type.h"
 #include "catalog/pg_type_d.h"
 #include "common/hashfn.h"
+#include "bitutils.h"
 #include "fmgr.h"
 #include "hnsw.h"
+#include "halfutils.h"
 #include "lib/pairingheap.h"
 #include "sparsevec.h"
 #include "storage/bufmgr.h"
@@ -16,9 +18,112 @@
 #include "utils/rel.h"
 #include "hnswreorder.h"
 
+#if defined(USE_TARGET_CLONES)
+#define VECTOR_TARGET_CLONES __attribute__((target_clones("default", "avx2", "avx512f", "fma")))
+#else
+#define VECTOR_TARGET_CLONES
+#endif
+
 #if PG_VERSION_NUM >= 160000
 #include "varatt.h"
 #endif
+
+/* Local helpers for fast bit-packing and Hamming distance */
+VECTOR_TARGET_CLONES static inline void
+HnswBinarySignatureFromFloat(const float *x, int dim, uint64 *out, int dimBlocks)
+{
+	for (int b = 0; b < dimBlocks; b++)
+	{
+		uint64		word = 0;
+		int			base = b * 64;
+		int			limit = dim - base;
+
+		if (limit > 64)
+			limit = 64;
+
+		for (int i = 0; i < limit; i++)
+		{
+			if (x[base + i] > 0)
+				word |= UINT64CONST(1) << i;
+		}
+
+		out[b] = word;
+	}
+}
+
+VECTOR_TARGET_CLONES static inline void
+HnswBinarySignatureFromSQ8(const VectorSQ8 *sq8, int dim, uint64 *out, int dimBlocks)
+{
+	float		minv = sq8->min;
+	float		scale = sq8->scale;
+	const uint8 *data = sq8->data;
+	int			limitDim = Min(dim, (int) sq8->dim);
+
+	/* Avoid division by zero; if scale is zero, values are constant */
+	if (scale == 0)
+	{
+		bool		allPositive = minv > 0;
+		for (int b = 0; b < dimBlocks; b++)
+			out[b] = allPositive ? UINT64CONST(0xFFFFFFFFFFFFFFFF) : 0;
+		return;
+	}
+
+	float		threshold = -minv / scale;
+
+	for (int b = 0; b < dimBlocks; b++)
+	{
+		uint64		word = 0;
+		int			base = b * 64;
+		int			limit = limitDim - base;
+
+		if (limit <= 0)
+		{
+			out[b] = 0;
+			continue;
+		}
+
+		if (limit > 64)
+			limit = 64;
+
+		for (int i = 0; i < limit; i++)
+		{
+			if (data[base + i] > threshold)
+				word |= UINT64CONST(1) << i;
+		}
+
+		out[b] = word;
+	}
+}
+
+VECTOR_TARGET_CLONES static inline void
+HnswBinarySignatureFromHalf(const HalfVector *hv, int dim, uint64 *out, int dimBlocks)
+{
+	int		limitDim = Min(dim, (int) hv->dim);
+
+	for (int b = 0; b < dimBlocks; b++)
+	{
+		uint64		word = 0;
+		int			base = b * 64;
+		int			limit = limitDim - base;
+
+		if (limit <= 0)
+		{
+			out[b] = 0;
+			continue;
+		}
+
+		if (limit > 64)
+			limit = 64;
+
+		for (int i = 0; i < limit; i++)
+		{
+			if (HalfToFloat4(hv->x[base + i]) > 0)
+				word |= UINT64CONST(1) << i;
+		}
+
+		out[b] = word;
+	}
+}
 
 #if PG_VERSION_NUM < 170000
 static inline uint64
@@ -384,7 +489,7 @@ HnswInitElementFromBlock(BlockNumber blkno, OffsetNumber offno)
  * Get the metapage info
  */
 void
-HnswGetMetaPageInfo(Relation index, int *m, HnswElement * entryPoint)
+HnswGetMetaPageInfo(Relation index, int *m, int *dimensions, HnswElement * entryPoint)
 {
 	Buffer		buf;
 	Page		page;
@@ -400,6 +505,9 @@ HnswGetMetaPageInfo(Relation index, int *m, HnswElement * entryPoint)
 
 	if (m != NULL)
 		*m = metap->m;
+
+	if (dimensions != NULL)
+		*dimensions = metap->dimensions;
 
 	if (entryPoint != NULL)
 	{
@@ -423,7 +531,7 @@ HnswGetEntryPoint(Relation index)
 {
 	HnswElement entryPoint;
 
-	HnswGetMetaPageInfo(index, NULL, &entryPoint);
+	HnswGetMetaPageInfo(index, NULL, NULL, &entryPoint);
 
 	return entryPoint;
 }
@@ -537,15 +645,97 @@ HnswSetElementTuple(char *base, HnswElementTuple etup, HnswElement element)
 	memcpy(&etup->data, valuePtr, VARSIZE_ANY(valuePtr));
 }
 
+static inline int
+HnswGetDatumDim(Datum value, const HnswSupport *support)
+{
+	if (DatumGetPointer(value) == NULL)
+		return 0;
+
+	if (support != NULL && support->is_sq8)
+	{
+		Vector		*vec = (Vector *) DatumGetPointer(value);
+
+		if (vec->unused)
+			return ((VectorSQ8 *) vec)->dim;
+	}
+
+	if (support != NULL && support->is_halfvec)
+		return ((HalfVector *) DatumGetPointer(value))->dim;
+
+	return ((Vector *) DatumGetPointer(value))->dim;
+}
+
+/*
+ * Convert a vector datum into a binary signature (1 if > 0, else 0)
+ */
+void
+HnswVectorToBinarySignature(const HnswSupport *support, Datum value, int dim, uint64 *out, int dimBlocks)
+{
+	if (out == NULL || dimBlocks <= 0 || dim <= 0 || DatumGetPointer(value) == NULL)
+		return;
+
+	memset(out, 0, sizeof(uint64) * (Size) dimBlocks);
+
+	if (support != NULL && support->is_sq8)
+	{
+		Vector		*vec = (Vector *) DatumGetPointer(value);
+
+		if (vec->unused)
+		{
+			HnswBinarySignatureFromSQ8((VectorSQ8 *) vec, dim, out, dimBlocks);
+			return;
+		}
+	}
+
+	if (support != NULL && support->is_halfvec)
+	{
+		HnswBinarySignatureFromHalf((HalfVector *) DatumGetPointer(value), dim, out, dimBlocks);
+		return;
+	}
+
+	HnswBinarySignatureFromFloat(((Vector *) DatumGetPointer(value))->x, dim, out, dimBlocks);
+}
+
+/*
+ * Compute Hamming distance between two signatures
+ */
+int
+HnswHammingDistance(const uint64 *a, const uint64 *b, int dimBlocks)
+{
+	int			distance = 0;
+	int			i = 0;
+
+	for (; i + 3 < dimBlocks; i += 4)
+	{
+		distance += pg_popcount64(a[i] ^ b[i]);
+		distance += pg_popcount64(a[i + 1] ^ b[i + 1]);
+		distance += pg_popcount64(a[i + 2] ^ b[i + 2]);
+		distance += pg_popcount64(a[i + 3] ^ b[i + 3]);
+	}
+
+	for (; i < dimBlocks; i++)
+		distance += pg_popcount64(a[i] ^ b[i]);
+
+	return distance;
+}
+
 /*
  * Set neighbor tuple
  */
 void
-HnswSetNeighborTuple(char *base, HnswNeighborTuple ntup, HnswElement e, int m)
+HnswSetNeighborTuple(char *base, HnswNeighborTuple ntup, HnswElement e, int m, int dimensions, const HnswSupport *support)
 {
 	int			idx = 0;
+	int			count = (e->level + 2) * m;
+	int			dimBlocks = HnswBqNumBlocks(dimensions);
+	uint64		*bqBase = HnswNeighborTupleGetBqCode(ntup, m, 0, dimBlocks);
 
 	ntup->type = HNSW_NEIGHBOR_TUPLE_TYPE;
+	ntup->count = count;
+	ntup->version = e->version;
+
+	if (dimBlocks > 0)
+		MemSet(bqBase, 0, sizeof(uint64) * (Size) dimBlocks * count);
 
 	for (int lc = e->level; lc >= 0; lc--)
 	{
@@ -555,6 +745,7 @@ HnswSetNeighborTuple(char *base, HnswNeighborTuple ntup, HnswElement e, int m)
 		for (int i = 0; i < lm; i++)
 		{
 			ItemPointer indextid = &ntup->indextids[idx++];
+			uint64		*bqCode = dimBlocks > 0 ? HnswNeighborTupleGetBqCode(ntup, m, idx - 1, dimBlocks) : NULL;
 
 			if (i < neighbors->length)
 			{
@@ -562,14 +753,14 @@ HnswSetNeighborTuple(char *base, HnswNeighborTuple ntup, HnswElement e, int m)
 				HnswElement hce = HnswPtrAccess(base, hc->element);
 
 				ItemPointerSet(indextid, hce->blkno, hce->offno);
+
+				if (bqCode != NULL)
+					HnswVectorToBinarySignature(support, HnswGetValue(base, hce), dimensions, bqCode, dimBlocks);
 			}
 			else
 				ItemPointerSetInvalid(indextid);
 		}
 	}
-
-	ntup->count = idx;
-	ntup->version = e->version;
 }
 
 /*
@@ -967,7 +1158,7 @@ HnswLoadUnvisitedFromMemory(char *base, HnswElement element, HnswUnvisited * unv
  * Load neighbor index TIDs
  */
 bool
-HnswLoadNeighborTids(HnswElement element, ItemPointerData *indextids, Relation index, int m, int lm, int lc)
+HnswLoadNeighborTids(HnswElement element, ItemPointerData *indextids, uint64 *bqCodes, int dimBlocks, Relation index, int m, int lm, int lc)
 {
 	Buffer		buf;
 	Page		page;
@@ -994,6 +1185,9 @@ HnswLoadNeighborTids(HnswElement element, ItemPointerData *indextids, Relation i
 	start = (element->level - lc) * m;
 	memcpy(indextids, ntup->indextids + start, lm * sizeof(ItemPointerData));
 
+	if (bqCodes != NULL && dimBlocks > 0)
+		memcpy(bqCodes, HnswNeighborTupleGetBqCode(ntup, m, start, dimBlocks), (Size) lm * dimBlocks * sizeof(uint64));
+
 	UnlockReleaseBuffer(buf);
 	return true;
 }
@@ -1002,13 +1196,13 @@ HnswLoadNeighborTids(HnswElement element, ItemPointerData *indextids, Relation i
  * Load unvisited neighbors from disk
  */
 static void
-HnswLoadUnvisitedFromDisk(HnswElement element, HnswUnvisited * unvisited, int *unvisitedLength, visited_hash * v, Relation index, int m, int lm, int lc)
+HnswLoadUnvisitedFromDisk(HnswElement element, HnswUnvisited * unvisited, uint64 *bqCodes, int dimBlocks, int *unvisitedLength, visited_hash * v, Relation index, int m, int lm, int lc)
 {
 	ItemPointerData indextids[HNSW_MAX_M * 2];
 
 	*unvisitedLength = 0;
 
-	if (!HnswLoadNeighborTids(element, indextids, index, m, lm, lc))
+	if (!HnswLoadNeighborTids(element, indextids, bqCodes, dimBlocks, index, m, lm, lc))
 		return;
 
 	for (int i = 0; i < lm; i++)
@@ -1030,7 +1224,7 @@ HnswLoadUnvisitedFromDisk(HnswElement element, HnswUnvisited * unvisited, int *u
  * Algorithm 2 from paper
  */
 List *
-HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation index, HnswSupport * support, int m, bool inserting, HnswElement skipElement, visited_hash * v, pairingheap **discarded, bool initVisited, int64 *tuples, int patience)
+HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation index, HnswSupport * support, int m, int dimensions, bool inserting, HnswElement skipElement, visited_hash * v, pairingheap **discarded, bool initVisited, int64 *tuples, int patience)
 {
 	List	   *w = NIL;
 	pairingheap *C = pairingheap_allocate(CompareNearestCandidates, NULL);
@@ -1046,6 +1240,11 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 	bool		inMemory = index == NULL;
 	int			patience_limit = patience > 0 ? patience : HNSW_SEARCH_PATIENCE;
 	int			steps_without_improvement = 0;
+	int			effectiveDimensions = dimensions;
+	int			dimBlocks = 0;
+	uint64		*queryBq = NULL;
+	uint64		*neighborBq = NULL;
+	int			bqSkipThreshold = 0;
 
 	if (v == NULL)
 	{
@@ -1066,6 +1265,36 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 	{
 		neighborhoodSize = HNSW_NEIGHBOR_ARRAY_SIZE(lm);
 		localNeighborhood = palloc(neighborhoodSize);
+	}
+	else
+	{
+		int			dim = HnswGetDatumDim(q->value, support);
+
+		if (effectiveDimensions <= 0)
+			effectiveDimensions = dim;
+		else if (dim > 0)
+			effectiveDimensions = Min(effectiveDimensions, dim);
+
+		dimBlocks = HnswBqNumBlocks(effectiveDimensions);
+
+		/* Only apply BQ filtering on higher-dimensional spaces to avoid recall loss on tiny dims */
+		if (dimBlocks > 0 && effectiveDimensions >= 16)
+		{
+			queryBq = palloc(sizeof(uint64) * dimBlocks);
+			neighborBq = palloc(sizeof(uint64) * (Size) dimBlocks * lm);
+			bqSkipThreshold = (int) (effectiveDimensions * 0.4);
+
+			if (bqSkipThreshold < 0)
+				bqSkipThreshold = 0;
+			else if (bqSkipThreshold > dimBlocks * 64)
+				bqSkipThreshold = dimBlocks * 64;
+
+			HnswVectorToBinarySignature(support, q->value, effectiveDimensions, queryBq, dimBlocks);
+		}
+		else
+		{
+			dimBlocks = 0;
+		}
 	}
 
 	/* Add entry points to v, C, and W */
@@ -1114,11 +1343,36 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 		if (inMemory)
 			HnswLoadUnvisitedFromMemory(base, cElement, unvisited, &unvisitedLength, v, lc, localNeighborhood, neighborhoodSize);
 		else
-			HnswLoadUnvisitedFromDisk(cElement, unvisited, &unvisitedLength, v, index, m, lm, lc);
+			HnswLoadUnvisitedFromDisk(cElement, unvisited, neighborBq, dimBlocks, &unvisitedLength, v, index, m, lm, lc);
 
 		/* OK to count elements instead of tuples */
 		if (tuples != NULL)
 			(*tuples) += unvisitedLength;
+
+		/* Pre-filter neighbors by Hamming threshold to avoid per-item checks */
+		if (!inMemory && neighborBq != NULL && dimBlocks > 0)
+		{
+			int			filtered = 0;
+
+			for (int i = 0; i < unvisitedLength; i++)
+			{
+				uint64 *srcCode = neighborBq + ((Size) i * dimBlocks);
+				int			hdist = HnswHammingDistance(queryBq, srcCode, dimBlocks);
+
+				if (hdist > bqSkipThreshold)
+					continue;
+
+				if (filtered != i)
+				{
+					unvisited[filtered] = unvisited[i];
+					memcpy(neighborBq + ((Size) filtered * dimBlocks), srcCode, sizeof(uint64) * dimBlocks);
+				}
+
+				filtered++;
+			}
+
+			unvisitedLength = filtered;
+		}
 
 		for (int i = 0; i < unvisitedLength; i++)
 		{
@@ -1126,6 +1380,7 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 			HnswSearchCandidate *e;
 			double		eDistance;
 			bool		alwaysAdd = wlen < ef;
+			uint64		*neighborCode = (!inMemory && neighborBq != NULL && dimBlocks > 0) ? neighborBq + ((Size) i * dimBlocks) : NULL;
 
 			f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
 
@@ -1498,7 +1753,7 @@ PrecomputeHash(char *base, HnswElement element)
  * Algorithm 1 from paper
  */
 void
-HnswFindElementNeighbors(char *base, HnswElement element, HnswElement entryPoint, Relation index, HnswSupport * support, int m, int efConstruction, bool existing, int patience)
+HnswFindElementNeighbors(char *base, HnswElement element, HnswElement entryPoint, Relation index, HnswSupport * support, int m, int dimensions, int efConstruction, bool existing, int patience)
 {
 	List	   *ep;
 	List	   *w;
@@ -1525,7 +1780,7 @@ HnswFindElementNeighbors(char *base, HnswElement element, HnswElement entryPoint
 	/* 1st phase: greedy search to insert level */
 	for (int lc = entryLevel; lc >= level + 1; lc--)
 	{
-		w = HnswSearchLayer(base, &q, ep, 1, lc, index, support, m, true, skipElement, NULL, NULL, true, NULL, patience);
+		w = HnswSearchLayer(base, &q, ep, 1, lc, index, support, m, dimensions, true, skipElement, NULL, NULL, true, NULL, patience);
 		ep = w;
 	}
 
@@ -1544,7 +1799,7 @@ HnswFindElementNeighbors(char *base, HnswElement element, HnswElement entryPoint
 		List	   *lw = NIL;
 		ListCell   *lc2;
 
-		w = HnswSearchLayer(base, &q, ep, efConstruction, lc, index, support, m, true, skipElement, NULL, NULL, true, NULL, patience);
+		w = HnswSearchLayer(base, &q, ep, efConstruction, lc, index, support, m, dimensions, true, skipElement, NULL, NULL, true, NULL, patience);
 
 		/* Convert search candidates to candidates */
 		foreach(lc2, w)
