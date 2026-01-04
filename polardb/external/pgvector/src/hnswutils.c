@@ -37,15 +37,26 @@ HnswBinarySignatureFromFloat(const float *x, int dim, uint64 *out, int dimBlocks
 		uint64		word = 0;
 		int			base = b * 64;
 		int			limit = dim - base;
+		const float *px = x + base;
 
 		if (limit > 64)
 			limit = 64;
 
-		for (int i = 0; i < limit; i++)
+		/* Branchless packing to reduce mispredicts */
+		int i = 0;
+		for (; i + 7 < limit; i += 8)
 		{
-			if (x[base + i] > 0)
-				word |= UINT64CONST(1) << i;
+			word |= (uint64) (px[i] > 0) << (i + 0);
+			word |= (uint64) (px[i + 1] > 0) << (i + 1);
+			word |= (uint64) (px[i + 2] > 0) << (i + 2);
+			word |= (uint64) (px[i + 3] > 0) << (i + 3);
+			word |= (uint64) (px[i + 4] > 0) << (i + 4);
+			word |= (uint64) (px[i + 5] > 0) << (i + 5);
+			word |= (uint64) (px[i + 6] > 0) << (i + 6);
+			word |= (uint64) (px[i + 7] > 0) << (i + 7);
 		}
+		for (; i < limit; i++)
+			word |= (uint64) (px[i] > 0) << i;
 
 		out[b] = word;
 	}
@@ -75,6 +86,7 @@ HnswBinarySignatureFromSQ8(const VectorSQ8 *sq8, int dim, uint64 *out, int dimBl
 		uint64		word = 0;
 		int			base = b * 64;
 		int			limit = limitDim - base;
+		const uint8 *pd = data + base;
 
 		if (limit <= 0)
 		{
@@ -85,11 +97,20 @@ HnswBinarySignatureFromSQ8(const VectorSQ8 *sq8, int dim, uint64 *out, int dimBl
 		if (limit > 64)
 			limit = 64;
 
-		for (int i = 0; i < limit; i++)
+		int i = 0;
+		for (; i + 7 < limit; i += 8)
 		{
-			if (data[base + i] > threshold)
-				word |= UINT64CONST(1) << i;
+			word |= (uint64) (pd[i] > threshold) << (i + 0);
+			word |= (uint64) (pd[i + 1] > threshold) << (i + 1);
+			word |= (uint64) (pd[i + 2] > threshold) << (i + 2);
+			word |= (uint64) (pd[i + 3] > threshold) << (i + 3);
+			word |= (uint64) (pd[i + 4] > threshold) << (i + 4);
+			word |= (uint64) (pd[i + 5] > threshold) << (i + 5);
+			word |= (uint64) (pd[i + 6] > threshold) << (i + 6);
+			word |= (uint64) (pd[i + 7] > threshold) << (i + 7);
 		}
+		for (; i < limit; i++)
+			word |= (uint64) (pd[i] > threshold) << i;
 
 		out[b] = word;
 	}
@@ -105,6 +126,7 @@ HnswBinarySignatureFromHalf(const HalfVector *hv, int dim, uint64 *out, int dimB
 		uint64		word = 0;
 		int			base = b * 64;
 		int			limit = limitDim - base;
+		const uint16 *px = hv->x + base;
 
 		if (limit <= 0)
 		{
@@ -115,11 +137,16 @@ HnswBinarySignatureFromHalf(const HalfVector *hv, int dim, uint64 *out, int dimB
 		if (limit > 64)
 			limit = 64;
 
-		for (int i = 0; i < limit; i++)
+		int i = 0;
+		for (; i + 3 < limit; i += 4)
 		{
-			if (HalfToFloat4(hv->x[base + i]) > 0)
-				word |= UINT64CONST(1) << i;
+			word |= (uint64) (HalfToFloat4(px[i]) > 0) << (i + 0);
+			word |= (uint64) (HalfToFloat4(px[i + 1]) > 0) << (i + 1);
+			word |= (uint64) (HalfToFloat4(px[i + 2]) > 0) << (i + 2);
+			word |= (uint64) (HalfToFloat4(px[i + 3]) > 0) << (i + 3);
 		}
+		for (; i < limit; i++)
+			word |= (uint64) (HalfToFloat4(px[i]) > 0) << i;
 
 		out[b] = word;
 	}
@@ -1284,11 +1311,6 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 			neighborBq = palloc(sizeof(uint64) * (Size) dimBlocks * lm);
 			bqSkipThreshold = (int) (effectiveDimensions * 0.4);
 
-			if (bqSkipThreshold < 0)
-				bqSkipThreshold = 0;
-			else if (bqSkipThreshold > dimBlocks * 64)
-				bqSkipThreshold = dimBlocks * 64;
-
 			HnswVectorToBinarySignature(support, q->value, effectiveDimensions, queryBq, dimBlocks);
 		}
 		else
@@ -1380,7 +1402,6 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 			HnswSearchCandidate *e;
 			double		eDistance;
 			bool		alwaysAdd = wlen < ef;
-			uint64		*neighborCode = (!inMemory && neighborBq != NULL && dimBlocks > 0) ? neighborBq + ((Size) i * dimBlocks) : NULL;
 
 			f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
 
