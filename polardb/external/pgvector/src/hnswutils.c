@@ -752,7 +752,6 @@ HnswLoadElementImpl(BlockNumber blkno, OffsetNumber offno, double *distance, Hns
 
 	/* Read vector */
 	buf = ReadBuffer(index, blkno);
-	LockBuffer(buf, BUFFER_LOCK_SHARE);
 	page = BufferGetPage(buf);
 
 	etup = (HnswElementTuple) PageGetItem(page, PageGetItemId(page, offno));
@@ -777,7 +776,7 @@ HnswLoadElementImpl(BlockNumber blkno, OffsetNumber offno, double *distance, Hns
 		HnswLoadElementFromTuple(*element, etup, true, loadVec);
 	}
 
-	UnlockReleaseBuffer(buf);
+	ReleaseBuffer(buf);
 }
 
 /*
