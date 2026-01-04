@@ -30,6 +30,24 @@
 #include "vector.h"
 
 /*
+ * Version-tagged visited set for O(1) lookup
+ * Instead of using a hash table, we use an array of tags and a global counter.
+ * At the start of each search, increment current_tag.
+ * To mark a node as visited: visited_tags[nodeId] = current_tag
+ * To check if visited: visited_tags[nodeId] == current_tag
+ */
+typedef struct ShmVisitedTags
+{
+	int		   *tags;			/* Array of visited tags, size = numElements */
+	int			current_tag;	/* Current tag value */
+	int			num_elements;	/* Size of tags array */
+} ShmVisitedTags;
+
+/* Per-backend cached visited tags structure */
+static ShmVisitedTags *cached_visited = NULL;
+static int cached_visited_num_elements = 0;
+
+/*
  * Global shared memory handle cache (per-backend)
  * Uses simple single-entry cache since competition typically uses one index
  * IMPORTANT: This is NOT shared between backends! Each backend must reload.
@@ -808,13 +826,72 @@ HnswShmGetEntryCandidate(HnswShmGraph *graph, HnswQuery *q,
 }
 
 /*
- * Helper: Add to visited set (using element index as key)
+ * Get or create cached visited tags structure
+ * Reuses memory across queries for efficiency
+ */
+static ShmVisitedTags *
+ShmGetVisitedTags(int numElements)
+{
+	if (cached_visited == NULL || cached_visited_num_elements < numElements)
+	{
+		/* Free old structure if it exists */
+		if (cached_visited != NULL)
+		{
+			pfree(cached_visited->tags);
+			pfree(cached_visited);
+		}
+		
+		/* Allocate new structure */
+		cached_visited = (ShmVisitedTags *) MemoryContextAlloc(
+			TopMemoryContext, sizeof(ShmVisitedTags));
+		cached_visited->tags = (int *) MemoryContextAllocZero(
+			TopMemoryContext, sizeof(int) * numElements);
+		cached_visited->current_tag = 0;
+		cached_visited->num_elements = numElements;
+		cached_visited_num_elements = numElements;
+	}
+	
+	return cached_visited;
+}
+
+/*
+ * Initialize visited tags for a new search
+ * Simply increment the current_tag to invalidate all previous marks
  */
 static void
-ShmAddToVisited(visited_hash *v, int elemIdx, uint32 hash, bool *found)
+ShmInitVisitedTags(ShmVisitedTags *v)
 {
-	/* Use offset hash with element index as key */
-	offsethash_insert_hash(v->offsets, (Size)elemIdx, hash, found);
+	v->current_tag++;
+	/* Handle overflow: reset all tags to 0 */
+	if (v->current_tag == INT_MAX - 2)
+	{
+		memset(v->tags, 0, sizeof(int) * v->num_elements);
+		v->current_tag = 1;
+	}
+}
+
+/*
+ * Helper: Add to visited set (using element index as key)
+ * Uses version tag array for O(1) lookup
+ */
+static void
+ShmAddToVisitedTags(ShmVisitedTags *v, int elemIdx, bool *found)
+{
+	if (elemIdx < 0 || elemIdx >= v->num_elements)
+	{
+		*found = false;
+		return;
+	}
+	
+	if (v->tags[elemIdx] == v->current_tag)
+	{
+		*found = true;
+	}
+	else
+	{
+		v->tags[elemIdx] = v->current_tag;
+		*found = false;
+	}
 }
 
 /*
@@ -833,23 +910,18 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 	pairingheap *C;
 	pairingheap *W;
 	int			wlen = 0;
-	visited_hash vh;
 	ListCell   *lc2;
 	int			patience_limit = patience > 0 ? patience : HNSW_SEARCH_PATIENCE;
 	int			steps_without_improvement = 0;
+	ShmVisitedTags *visitedTags;
 	
-	if (v == NULL)
-	{
-		v = &vh;
-		initVisited = true;
-	}
+	/* Get or create cached visited tags structure */
+	visitedTags = ShmGetVisitedTags(graph->numElements);
 	
 	if (initVisited)
 	{
-		/* Initialize visited hash using offset hash (element indices) */
-		v->offsets = offsethash_create(CurrentMemoryContext, 
-									   Min(ef * m * 2, graph->numElements),
-									   NULL);
+		/* Initialize visited tags for new search */
+		ShmInitVisitedTags(visitedTags);
 		
 		if (discarded != NULL)
 			*discarded = pairingheap_allocate(ShmCompareNearestCandidates, NULL);
@@ -868,7 +940,7 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 		
 		if (initVisited && elem)
 		{
-			ShmAddToVisited(v, elemIdx, elem->hash, &found);
+			ShmAddToVisitedTags(visitedTags, elemIdx, &found);
 			
 			if (tuples != NULL)
 				(*tuples)++;
@@ -922,8 +994,8 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 			if (neighborElem == NULL)
 				continue;
 			
-			/* Check if visited */
-			ShmAddToVisited(v, neighborIdx, neighborElem->hash, &found);
+			/* Check if visited using version tags */
+			ShmAddToVisitedTags(visitedTags, neighborIdx, &found);
 			if (found)
 				continue;
 			
