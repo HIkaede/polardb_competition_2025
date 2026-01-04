@@ -609,7 +609,7 @@ HnswLoadElementFromTuple(HnswElement element, HnswElementTuple etup, bool loadHe
 /*
  * Calculate the distance between values
  */
-static inline double
+double
 HnswGetDistance(Datum a, Datum b, HnswSupport * support)
 {
 	/* Treat NULL query or index vectors as zero distance to match existing behavior */

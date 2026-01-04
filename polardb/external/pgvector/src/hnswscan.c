@@ -2,11 +2,117 @@
 
 #include "access/relscan.h"
 #include "hnsw.h"
+#include "hnswshm.h"
 #include "pgstat.h"
 #include "storage/bufmgr.h"
 #include "storage/lmgr.h"
 #include "utils/float.h"
+#include "utils/hsearch.h"
 #include "utils/memutils.h"
+
+/*
+ * Entry for tracking HeapTID usage per shared memory element
+ * (used to avoid modifying shared memory during concurrent scans)
+ */
+typedef struct ShmElemUsageEntry
+{
+	int			elemIdx;		/* Element index (hash key) */
+	int			usedCount;		/* Number of HeapTIDs already returned */
+} ShmElemUsageEntry;
+
+/*
+ * Get scan items from shared memory graph (zero-IO path)
+ */
+static List *
+GetScanItemsShm(IndexScanDesc scan, Datum value)
+{
+	HnswScanOpaque so = (HnswScanOpaque) scan->opaque;
+	Relation	index = scan->indexRelation;
+	HnswSupport *support = &so->support;
+	HnswShmGraph *shmGraph;
+	HnswSearchCandidate *entrySc;
+	List	   *ep;
+	List	   *w;
+	HnswQuery  *q = &so->q;
+	int			patience = HnswGetPatience(index);
+	List	   *result;
+
+	/* Get shared memory graph */
+	shmGraph = HnswShmGet(index);
+	if (shmGraph == NULL || !shmGraph->valid)
+	{
+		elog(LOG, "HnswShm Query: graph is NULL or invalid");
+		return NIL;  /* Fall back to disk path */
+	}
+
+	q->value = value;
+	so->m = shmGraph->m;
+
+	if (shmGraph->entryPointIdx < 0)
+	{
+		elog(LOG, "HnswShm Query: entryPointIdx < 0");
+		return NIL;
+	}
+
+	/* Get entry point candidate */
+	entrySc = HnswShmGetEntryCandidate(shmGraph, q, index, support);
+	if (entrySc == NULL)
+	{
+		elog(LOG, "HnswShm Query: entrySc is NULL");
+		return NIL;
+	}
+
+	elog(LOG, "HnswShm Query: Starting search, entryPointIdx=%d, maxLevel=%d, m=%d, numElements=%d",
+		 shmGraph->entryPointIdx, shmGraph->maxLevel, shmGraph->m, shmGraph->numElements);
+
+	ep = list_make1(entrySc);
+
+	/* Search upper layers */
+	for (int lc = shmGraph->maxLevel; lc >= 1; lc--)
+	{
+		w = HnswShmSearchLayer(shmGraph, q, ep, 1, lc, index, support, 
+							   shmGraph->m, NULL, NULL, true, NULL, patience);
+		ep = w;
+		if (list_length(ep) == 0)
+		{
+			elog(LOG, "HnswShm Query: upper layer %d returned empty", lc);
+			break;
+		}
+	}
+
+	/* Search layer 0 with ef_search */
+	result = HnswShmSearchLayer(shmGraph, q, ep, hnsw_ef_search, 0, index, support,
+							  shmGraph->m, &so->v, 
+							  hnsw_iterative_scan != HNSW_ITERATIVE_SCAN_OFF ? &so->discarded : NULL,
+							  true, &so->tuples, patience);
+	
+	elog(LOG, "HnswShm Query VERSION_FIX_V2: layer 0 returned %d candidates", list_length(result));
+	
+	/* DEBUG: Log first few candidates with their HeapTIDs */
+	if (list_length(result) > 0)
+	{
+		ListCell *lc;
+		int i = 0;
+		foreach(lc, result)
+		{
+			if (i >= 5) break;
+			HnswSearchCandidate *cand = (HnswSearchCandidate *) lfirst(lc);
+			int candIdx = cand->element.relptr.relptr_off - 1;
+			HnswShmElement *candElem = HnswShmGetElement(shmGraph, candIdx);
+			if (candElem)
+			{
+				ItemPointerData *htids = HnswShmGetHeapTids(shmGraph, candElem);
+				elog(LOG, "HnswShm Query CANDIDATE %d: elemIdx=%d, distance=%.4f, heaptidsLength=%d, heaptid[0]=(%u,%u)",
+					 i, candIdx, cand->distance, candElem->heaptidsLength,
+					 candElem->heaptidsLength > 0 ? ItemPointerGetBlockNumber(&htids[0]) : 0,
+					 candElem->heaptidsLength > 0 ? ItemPointerGetOffsetNumber(&htids[0]) : 0);
+			}
+			i++;
+		}
+	}
+	
+	return result;
+}
 
 /*
  * Algorithm 5 from paper
@@ -129,6 +235,7 @@ hnswbeginscan(Relation index, int nkeys, int norderbys)
 
 	so = (HnswScanOpaque) palloc(sizeof(HnswScanOpaqueData));
 	so->typeInfo = HnswGetTypeInfo(index);
+	so->shmElemUsage = NULL;  /* Initialize shared memory usage tracker */
 
 	/* Set support functions */
 	HnswInitSupport(&so->support, index);
@@ -164,6 +271,7 @@ hnswrescan(IndexScanDesc scan, ScanKey keys, int nkeys, ScanKey orderbys, int no
 	so->v.tids = NULL;
 	so->discarded = NULL;
 	so->q_sq8 = NULL;		/* Reset cached quantized query vector */
+	so->shmElemUsage = NULL;	/* Reset shared memory element usage tracker */
 	so->tuples = 0;
 	so->previousDistance = -get_float8_infinity();
 	MemoryContextReset(so->tmpCtx);
@@ -271,6 +379,23 @@ hnswgettuple(IndexScanDesc scan, ScanDirection dir)
 		}
 
 		/*
+		 * Try shared memory path first (zero-IO) if enabled
+		 */
+		if (HnswShmEnabled(scan->indexRelation))
+		{
+			so->w = GetScanItemsShm(scan, value);
+			
+			/* If shared memory graph is valid and returned results, use them */
+			if (list_length(so->w) > 0)
+			{
+				so->first = false;
+				/* Skip to result processing - no disk locks needed */
+				goto process_results;
+			}
+			/* Fall through to disk path if shared memory not available */
+		}
+
+		/*
 		 * Get a shared lock. This allows vacuum to ensure no in-flight scans
 		 * before marking tuples as deleted.
 		 */
@@ -288,12 +413,25 @@ hnswgettuple(IndexScanDesc scan, ScanDirection dir)
 #endif
 	}
 
+process_results:
 	for (;;)
 	{
 		char	   *base = NULL;
 		HnswSearchCandidate *sc;
 		HnswElement element;
 		ItemPointer heaptid;
+		bool		usingShmGraph = HnswShmEnabled(scan->indexRelation);
+		HnswShmGraph *shmGraph = usingShmGraph ? HnswShmGet(scan->indexRelation) : NULL;
+
+		/* DEBUG: Log entry to process_results */
+		if (so->tuples < 2)
+		{
+			elog(LOG, "HnswShm process_results VERSION_FIX_V2: usingShmGraph=%d, shmGraph=%p, w_len=%d, tuples=%ld",
+				 usingShmGraph, (void*)shmGraph, list_length(so->w), (long)so->tuples);
+			if (shmGraph)
+				elog(LOG, "HnswShm process_results: shmGraph->valid=%d, numElements=%d", 
+					 shmGraph->valid, shmGraph->numElements);
+		}
 
 		if (list_length(so->w) == 0)
 		{
@@ -324,11 +462,13 @@ hnswgettuple(IndexScanDesc scan, ScanDirection dir)
 				 * been deleted (and replaced), so when reading neighbors, the
 				 * element version must be checked.
 				 */
-				LockPage(scan->indexRelation, HNSW_SCAN_LOCK, ShareLock);
-
-				so->w = ResumeScanItems(scan);
-
-				UnlockPage(scan->indexRelation, HNSW_SCAN_LOCK, ShareLock);
+				if (!usingShmGraph)
+				{
+					LockPage(scan->indexRelation, HNSW_SCAN_LOCK, ShareLock);
+					so->w = ResumeScanItems(scan);
+					UnlockPage(scan->indexRelation, HNSW_SCAN_LOCK, ShareLock);
+				}
+				/* For shm path, no resume support yet - just return empty */
 
 #if defined(HNSW_MEMORY)
 				ShowMemoryUsage(so);
@@ -340,24 +480,118 @@ hnswgettuple(IndexScanDesc scan, ScanDirection dir)
 		}
 
 		sc = llast(so->w);
-		element = HnswPtrAccess(base, sc->element);
-
-		/* Move to next element if no valid heap TIDs */
-		if (element->heaptidsLength == 0)
+		
+		/* Handle shared memory vs disk results differently */
+		if (usingShmGraph && shmGraph != NULL && shmGraph->valid)
 		{
-			so->w = list_delete_last(so->w);
-
-			/* Mark memory as free for next iteration */
-			if (hnsw_iterative_scan != HNSW_ITERATIVE_SCAN_OFF)
+			/* Shared memory path: element index is stored in relptr offset */
+			int elemIdx = sc->element.relptr.relptr_off - 1;
+			HnswShmElement *shmElem = HnswShmGetElement(shmGraph, elemIdx);
+			ItemPointerData *tids;
+			int totalTids;
+			int usedTids;
+			ShmElemUsageEntry *usageEntry;
+			bool found;
+			
+			/* DEBUG: Log first few elements */
+			if (so->tuples < 3)
 			{
-				pfree(element);
-				pfree(sc);
+				elog(LOG, "HnswShm process_results: elemIdx=%d, shmElem=%p", 
+					 elemIdx, (void*)shmElem);
+				if (shmElem)
+					elog(LOG, "HnswShm process_results: heaptidsLength=%d, blkno=%u, offno=%u",
+						 shmElem->heaptidsLength, shmElem->blkno, shmElem->offno);
+			}
+			
+			if (shmElem == NULL || shmElem->heaptidsLength == 0)
+			{
+				so->w = list_delete_last(so->w);
+				continue;
+			}
+			
+			/* Initialize usage tracking hash table if needed */
+			if (so->shmElemUsage == NULL)
+			{
+				HASHCTL hashctl;
+				
+				memset(&hashctl, 0, sizeof(hashctl));
+				hashctl.keysize = sizeof(int);
+				hashctl.entrysize = sizeof(ShmElemUsageEntry);
+				hashctl.hcxt = so->tmpCtx;
+				so->shmElemUsage = hash_create("ShmElemUsage",
+											   256,
+											   &hashctl,
+											   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+			}
+			
+			/* Get or create usage entry for this element */
+			usageEntry = (ShmElemUsageEntry *) hash_search(so->shmElemUsage,
+														   &elemIdx,
+														   HASH_ENTER,
+														   &found);
+			if (!found)
+				usageEntry->usedCount = 0;
+			
+			/* Get HeapTID count from shared memory (read-only) */
+			totalTids = shmElem->heaptidsLength;
+			usedTids = usageEntry->usedCount;
+			
+			/* Check if all HeapTIDs for this element have been returned */
+			if (usedTids >= totalTids)
+			{
+				so->w = list_delete_last(so->w);
+				continue;
+			}
+			
+			/* Get HeapTID from shared memory (read-only access) */
+			tids = HnswShmGetHeapTids(shmGraph, shmElem);
+			
+			/* DEBUG: Log HeapTID info for first few results */
+			if (so->tuples < 5)
+			{
+				elog(LOG, "HnswShm Query: elemIdx=%d, blkno=%u, offno=%u, totalTids=%d, usedTids=%d",
+					 elemIdx, shmElem->blkno, shmElem->offno, totalTids, usedTids);
+				if (tids != NULL && usedTids < totalTids)
+				{
+					ItemPointerData *tid0 = &tids[0];
+					ItemPointerData *tidN = &tids[usedTids];
+					elog(LOG, "HnswShm Query: tid[0]=(%u,%u), tid[usedTids]=(%u,%u)",
+						 ItemPointerGetBlockNumber(tid0), ItemPointerGetOffsetNumber(tid0),
+						 ItemPointerGetBlockNumber(tidN), ItemPointerGetOffsetNumber(tidN));
+				}
+			}
+			
+			/* 
+			 * Fix: HeapTIDs are stored from index 0 forward, not backward!
+			 * Use usedTids as index directly instead of reversing
+			 */
+			heaptid = &tids[usedTids];
+			
+			/* Increment local usage counter (not modifying shared memory!) */
+			usageEntry->usedCount++;
+		}
+		else
+		{
+			/* Original disk path */
+			element = HnswPtrAccess(base, sc->element);
+
+			/* Move to next element if no valid heap TIDs */
+			if (element->heaptidsLength == 0)
+			{
+				so->w = list_delete_last(so->w);
+
+				/* Mark memory as free for next iteration */
+				if (hnsw_iterative_scan != HNSW_ITERATIVE_SCAN_OFF)
+				{
+					pfree(element);
+					pfree(sc);
+				}
+
+				continue;
 			}
 
-			continue;
+			heaptid = &element->heaptids[--element->heaptidsLength];
 		}
-
-		heaptid = &element->heaptids[--element->heaptidsLength];
 
 		if (hnsw_iterative_scan == HNSW_ITERATIVE_SCAN_STRICT)
 		{

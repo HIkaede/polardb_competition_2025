@@ -51,6 +51,7 @@
 #include "commands/progress.h"
 #include "hnsw.h"
 #include "hnswreorder.h"
+#include "hnswshm.h"
 #include "miscadmin.h"
 #include "optimizer/optimizer.h"
 #include "storage/bufmgr.h"
@@ -1174,6 +1175,16 @@ hnswbuild(Relation heap, Relation index, IndexInfo *indexInfo)
 	result = (IndexBuildResult *) palloc(sizeof(IndexBuildResult));
 	result->heap_tuples = buildstate.reltuples;
 	result->index_tuples = buildstate.indtuples;
+
+	/* Preload to shared memory if shm=on */
+	if (HnswShmEnabled(index))
+	{
+		HnswShmGraph *shmGraph = HnswShmLoad(index);
+		if (shmGraph != NULL)
+			elog(DEBUG1, "HnswBuild: Preloaded %d elements to shared memory", shmGraph->numElements);
+		else
+			elog(WARNING, "HnswBuild: Failed to preload to shared memory");
+	}
 
 	return result;
 }

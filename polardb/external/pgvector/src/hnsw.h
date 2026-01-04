@@ -193,6 +193,7 @@ typedef struct HnswOptions
 	int			efConstruction; /* size of dynamic candidate list */
 	int			patience;		/* patience limit for adaptive early stopping */
 	int			gorderWindowSize; /* window size for Gorder reordering */
+	bool		shm;			/* enable shared memory graph for queries */
 }			HnswOptions;
 
 typedef struct HnswGraph
@@ -335,6 +336,8 @@ typedef struct HnswMetaPageData
 	OffsetNumber entryOffno;
 	int16		entryLevel;
 	BlockNumber insertPage;
+	uint32		shmHandle;		/* DSM handle for shared memory graph */
+	uint32		_padding;		/* Alignment padding */
 }			HnswMetaPageData;
 
 typedef HnswMetaPageData * HnswMetaPage;
@@ -402,6 +405,9 @@ typedef struct HnswScanOpaqueData
 
 	/* Support functions */
 	HnswSupport support;
+
+	/* Shared memory scan state */
+	HTAB	   *shmElemUsage;	/* Track HeapTID usage per element (local) */
 }			HnswScanOpaqueData;
 
 typedef HnswScanOpaqueData * HnswScanOpaque;
@@ -461,6 +467,7 @@ bool		HnswInsertTupleOnDisk(Relation index, HnswSupport * support, Datum value, 
 void		HnswUpdateNeighborsOnDisk(Relation index, HnswSupport * support, HnswElement e, int m, bool checkExisting, bool building);
 void		HnswLoadElementFromTuple(HnswElement element, HnswElementTuple etup, bool loadHeaptids, bool loadVec);
 void		HnswLoadElement(HnswElement element, double *distance, HnswQuery * q, Relation index, HnswSupport * support, bool loadVec, double *maxDistance);
+double		HnswGetDistance(Datum a, Datum b, HnswSupport * support);
 bool		HnswFormIndexValue(Datum *out, Datum *values, bool *isnull, const HnswTypeInfo * typeInfo, HnswSupport * support);
 void		HnswSetElementTuple(char *base, HnswElementTuple etup, HnswElement element);
 void		HnswUpdateConnection(char *base, HnswNeighborArray * neighbors, HnswElement newElement, float distance, int lm, int *updateIdx, Relation index, HnswSupport * support);

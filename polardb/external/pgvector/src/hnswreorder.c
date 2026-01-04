@@ -672,6 +672,7 @@ RabbitComputePerm(GorderContext *ctx)
 	int			i;
 	int		   *vertexToCom;
 	int		   *localPerm;
+	int			stackCapacity;
 
 	elog(DEBUG1, "Rabbit Order: Computing final permutation from %d top-level communities",
 		 ctx->numTops);
@@ -690,9 +691,9 @@ RabbitComputePerm(GorderContext *ctx)
 	localPerm = (int *) palloc(sizeof(int) * ctx->numVertices);
 	/* Allocate larger stack: need space for both children and siblings */
 	stack = (uint32_t *) palloc(sizeof(uint32_t) * ctx->numVertices * 2);
+	stackCapacity = ctx->numVertices * 2;
 
 	/* Process each top-level community */
-	int stackCapacity = ctx->numVertices * 2;
 	for (comId = 0; comId < ctx->numTops; comId++)
 	{
 		uint32_t top = ctx->tops[comId];

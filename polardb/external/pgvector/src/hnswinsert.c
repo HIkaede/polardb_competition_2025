@@ -4,6 +4,7 @@
 
 #include "access/generic_xlog.h"
 #include "hnsw.h"
+#include "hnswshm.h"
 #include "storage/bufmgr.h"
 #include "storage/lmgr.h"
 #include "utils/datum.h"
@@ -814,6 +815,10 @@ hnswinsert(Relation index, Datum *values, bool *isnull, ItemPointer heap_tid,
 	/* Skip nulls */
 	if (isnull[0])
 		return false;
+
+	/* Invalidate shared memory graph on insert */
+	if (HnswShmEnabled(index))
+		HnswShmInvalidate(RelationGetRelid(index));
 
 	/* Create memory context */
 	insertCtx = AllocSetContextCreate(CurrentMemoryContext,
