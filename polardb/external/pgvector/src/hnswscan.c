@@ -41,7 +41,6 @@ GetScanItemsShm(IndexScanDesc scan, Datum value)
 	shmGraph = HnswShmGet(index);
 	if (shmGraph == NULL || !shmGraph->valid)
 	{
-		elog(LOG, "HnswShm Query: graph is NULL or invalid");
 		return NIL;  /* Fall back to disk path */
 	}
 
@@ -50,7 +49,6 @@ GetScanItemsShm(IndexScanDesc scan, Datum value)
 
 	if (shmGraph->entryPointIdx < 0)
 	{
-		elog(LOG, "HnswShm Query: entryPointIdx < 0");
 		return NIL;
 	}
 
@@ -58,12 +56,8 @@ GetScanItemsShm(IndexScanDesc scan, Datum value)
 	entrySc = HnswShmGetEntryCandidate(shmGraph, q, index, support);
 	if (entrySc == NULL)
 	{
-		elog(LOG, "HnswShm Query: entrySc is NULL");
 		return NIL;
 	}
-
-	elog(LOG, "HnswShm Query: Starting search, entryPointIdx=%d, maxLevel=%d, m=%d, numElements=%d",
-		 shmGraph->entryPointIdx, shmGraph->maxLevel, shmGraph->m, shmGraph->numElements);
 
 	ep = list_make1(entrySc);
 
@@ -75,7 +69,6 @@ GetScanItemsShm(IndexScanDesc scan, Datum value)
 		ep = w;
 		if (list_length(ep) == 0)
 		{
-			elog(LOG, "HnswShm Query: upper layer %d returned empty", lc);
 			break;
 		}
 	}
@@ -85,31 +78,6 @@ GetScanItemsShm(IndexScanDesc scan, Datum value)
 							  shmGraph->m, &so->v, 
 							  hnsw_iterative_scan != HNSW_ITERATIVE_SCAN_OFF ? &so->discarded : NULL,
 							  true, &so->tuples, patience);
-	
-	elog(LOG, "HnswShm Query VERSION_FIX_V2: layer 0 returned %d candidates", list_length(result));
-	
-	/* DEBUG: Log first few candidates with their HeapTIDs */
-	if (list_length(result) > 0)
-	{
-		ListCell *lc;
-		int i = 0;
-		foreach(lc, result)
-		{
-			if (i >= 5) break;
-			HnswSearchCandidate *cand = (HnswSearchCandidate *) lfirst(lc);
-			int candIdx = cand->element.relptr.relptr_off - 1;
-			HnswShmElement *candElem = HnswShmGetElement(shmGraph, candIdx);
-			if (candElem)
-			{
-				ItemPointerData *htids = HnswShmGetHeapTids(shmGraph, candElem);
-				elog(LOG, "HnswShm Query CANDIDATE %d: elemIdx=%d, distance=%.4f, heaptidsLength=%d, heaptid[0]=(%u,%u)",
-					 i, candIdx, cand->distance, candElem->heaptidsLength,
-					 candElem->heaptidsLength > 0 ? ItemPointerGetBlockNumber(&htids[0]) : 0,
-					 candElem->heaptidsLength > 0 ? ItemPointerGetOffsetNumber(&htids[0]) : 0);
-			}
-			i++;
-		}
-	}
 	
 	return result;
 }
@@ -423,16 +391,6 @@ process_results:
 		bool		usingShmGraph = HnswShmEnabled(scan->indexRelation);
 		HnswShmGraph *shmGraph = usingShmGraph ? HnswShmGet(scan->indexRelation) : NULL;
 
-		/* DEBUG: Log entry to process_results */
-		if (so->tuples < 2)
-		{
-			elog(LOG, "HnswShm process_results VERSION_FIX_V2: usingShmGraph=%d, shmGraph=%p, w_len=%d, tuples=%ld",
-				 usingShmGraph, (void*)shmGraph, list_length(so->w), (long)so->tuples);
-			if (shmGraph)
-				elog(LOG, "HnswShm process_results: shmGraph->valid=%d, numElements=%d", 
-					 shmGraph->valid, shmGraph->numElements);
-		}
-
 		if (list_length(so->w) == 0)
 		{
 			if (hnsw_iterative_scan == HNSW_ITERATIVE_SCAN_OFF)
@@ -493,16 +451,6 @@ process_results:
 			ShmElemUsageEntry *usageEntry;
 			bool found;
 			
-			/* DEBUG: Log first few elements */
-			if (so->tuples < 3)
-			{
-				elog(LOG, "HnswShm process_results: elemIdx=%d, shmElem=%p", 
-					 elemIdx, (void*)shmElem);
-				if (shmElem)
-					elog(LOG, "HnswShm process_results: heaptidsLength=%d, blkno=%u, offno=%u",
-						 shmElem->heaptidsLength, shmElem->blkno, shmElem->offno);
-			}
-			
 			if (shmElem == NULL || shmElem->heaptidsLength == 0)
 			{
 				so->w = list_delete_last(so->w);
@@ -545,21 +493,6 @@ process_results:
 			
 			/* Get HeapTID from shared memory (read-only access) */
 			tids = HnswShmGetHeapTids(shmGraph, shmElem);
-			
-			/* DEBUG: Log HeapTID info for first few results */
-			if (so->tuples < 5)
-			{
-				elog(LOG, "HnswShm Query: elemIdx=%d, blkno=%u, offno=%u, totalTids=%d, usedTids=%d",
-					 elemIdx, shmElem->blkno, shmElem->offno, totalTids, usedTids);
-				if (tids != NULL && usedTids < totalTids)
-				{
-					ItemPointerData *tid0 = &tids[0];
-					ItemPointerData *tidN = &tids[usedTids];
-					elog(LOG, "HnswShm Query: tid[0]=(%u,%u), tid[usedTids]=(%u,%u)",
-						 ItemPointerGetBlockNumber(tid0), ItemPointerGetOffsetNumber(tid0),
-						 ItemPointerGetBlockNumber(tidN), ItemPointerGetOffsetNumber(tidN));
-				}
-			}
 			
 			/* 
 			 * Fix: HeapTIDs are stored from index 0 forward, not backward!

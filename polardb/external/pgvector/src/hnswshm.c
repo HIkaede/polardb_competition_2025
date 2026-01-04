@@ -115,9 +115,6 @@ WriteDsmHandleToMeta(Relation index, dsm_handle handle)
 	MarkBufferDirty(metaBuf);
 	
 	UnlockReleaseBuffer(metaBuf);
-	
-	elog(LOG, "HnswShm: [PID %d] Stored DSM handle %u in metadata for index %u",
-		 MyProcPid, handle, RelationGetRelid(index));
 }
 
 /* 
@@ -339,10 +336,7 @@ HnswShmLoad(Relation index)
 	HTAB	   *tidToIdx;
 	MemoryContext oldCtx;
 	MemoryContext loadCtx;
-	
-	elog(LOG, "HnswShm: [PID %d] Loading index %u into shared memory", 
-		 MyProcPid, RelationGetRelid(index));
-	
+
 	/* Read metadata */
 	metaBuf = ReadBuffer(index, HNSW_METAPAGE_BLKNO);
 	LockBuffer(metaBuf, BUFFER_LOCK_SHARE);
@@ -373,11 +367,9 @@ HnswShmLoad(Relation index)
 	{
 		MemoryContextSwitchTo(oldCtx);
 		MemoryContextDelete(loadCtx);
-		elog(LOG, "HnswShm: [PID %d] Index is empty", MyProcPid);
+
 		return NULL;
 	}
-	
-	elog(LOG, "HnswShm: [PID %d] VERSION_FIX_20260104_V2 - Found %d elements", MyProcPid, numElements);
 	
 	/* Calculate total size needed */
 	totalSize = MAXALIGN(sizeof(HnswShmGraph));
@@ -398,9 +390,6 @@ HnswShmLoad(Relation index)
 	neighborsOffset = totalSize;
 	totalSize += MAXALIGN((sizeof(HnswShmNeighbors) + sizeof(uint32) * m * 2) * numElements * HNSW_SHM_MAX_LEVEL);
 	
-	elog(LOG, "HnswShm: [PID %d] Allocating %zu bytes of shared memory", 
-		 MyProcPid, totalSize);
-	
 	/* Create DSM segment */
 	segment = dsm_create(totalSize, 0);
 	if (segment == NULL)
@@ -411,10 +400,7 @@ HnswShmLoad(Relation index)
 			 MyProcPid, totalSize);
 		return NULL;
 	}
-	
-	elog(LOG, "HnswShm: [PID %d] Created DSM segment, handle=%u", 
-		 MyProcPid, dsm_segment_handle(segment));
-	
+
 	/* Initialize graph header */
 	graph = (HnswShmGraph *) dsm_segment_address(segment);
 	memset(graph, 0, sizeof(HnswShmGraph));
@@ -492,33 +478,9 @@ HnswShmLoad(Relation index)
 				/* Copy vector - NOTE: data is flexible array member, use &etup->data */
 				vec = (Vector *) &etup->data;
 				vecSize = VARSIZE(vec);
-				
-				/* DIAGNOSTIC Step 1: Verify source vector from disk */
-				if (idx < 3)
-				{
-					elog(LOG, "DIAG WRITE idx=%d: Source vec ptr=%p, VARSIZE=%zu, dim=%d",
-						 idx, (void*)vec, vecSize, vec->dim);
-					elog(LOG, "DIAG WRITE idx=%d: Source x[0]=%.6f, x[1]=%.6f, x[2]=%.6f",
-						 idx, vec->x[0], vec->x[1], vec->x[2]);
-				}
-				
-				/* DIAGNOSTIC Step 2: Verify target address */
-				if (idx < 3)
-				{
-					elog(LOG, "DIAG WRITE idx=%d: Target vecOff=%zu, graph=%p, dest=%p, totalSize=%zu",
-						 idx, (Size)vecOff, (void*)graph, (void*)((char *)graph + vecOff), graph->totalSize);
-				}
-				
+
 				shmElem->vectorOffset = vecOff;
 				memcpy((char *)graph + vecOff, vec, vecSize);
-				
-				/* DIAGNOSTIC Step 3: Verify immediately after write */
-				if (idx < 3)
-				{
-					Vector *verifyVec = (Vector *)((char *)graph + vecOff);
-					elog(LOG, "DIAG WRITE idx=%d: After memcpy verify: dim=%d, x[0]=%.6f, x[1]=%.6f",
-						 idx, verifyVec->dim, verifyVec->x[0], verifyVec->x[1]);
-				}
 				
 				vecOff += MAXALIGN(vecSize);
 				
@@ -610,27 +572,6 @@ HnswShmLoad(Relation index)
 								}
 								shmNbrs->count = count;
 							}
-							
-							/* DEBUG: Log first few elements with full details */
-							if (idx < 5)
-							{
-								HnswShmNeighbors *nbrs0 = (HnswShmNeighbors *) ((char *)graph + shmElem->neighborOffsets[0]);
-								ItemPointerData *htids = (ItemPointerData *) ((char *)graph + shmElem->heaptidsOffset);
-								elog(LOG, "HnswShm Load DETAIL: idx=%d, elemPos=(%u,%u), neighborPos=(%u,%u), level=%d",
-									 idx, blkno, off, neighborPage, neighborOffno, shmElem->level);
-								elog(LOG, "HnswShm Load DETAIL: idx=%d, heaptidsLength=%d, heaptidsOffset=%u",
-									 idx, shmElem->heaptidsLength, shmElem->heaptidsOffset);
-								if (shmElem->heaptidsLength > 0)
-								{
-									elog(LOG, "HnswShm Load DETAIL: idx=%d, heaptid[0]=(%u,%u)",
-										 idx, ItemPointerGetBlockNumber(&htids[0]), ItemPointerGetOffsetNumber(&htids[0]));
-								}
-								elog(LOG, "HnswShm Load DETAIL: idx=%d, L0_neighbors=%d, first3_nbrs=[%d,%d,%d]",
-									 idx, nbrs0->count,
-									 nbrs0->count > 0 ? nbrs0->indices[0] : -1,
-									 nbrs0->count > 1 ? nbrs0->indices[1] : -1,
-									 nbrs0->count > 2 ? nbrs0->indices[2] : -1);
-							}
 						}
 					}
 					
@@ -676,27 +617,6 @@ HnswShmLoad(Relation index)
 	
 	UnlockReleaseBuffer(metaBuf);
 	
-	/* DIAGNOSTIC Step 4: Verify loaded data before marking valid */
-	{
-		int testIndices[] = {0, 1, 2, graph->entryPointIdx};
-		int t;
-		for (t = 0; t < 4; t++)
-		{
-			int testIdx = testIndices[t];
-			HnswShmElement *testElem;
-			Vector *testVec;
-			
-			if (testIdx < 0 || testIdx >= (int)numElements)
-				continue;
-			
-			testElem = HnswShmGetElement(graph, testIdx);
-			testVec = (Vector *) HnswShmGetPtr(graph, testElem->vectorOffset);
-			
-			elog(LOG, "DIAG FINAL VERIFY idx=%d: vectorOffset=%u, dim=%d, x[0]=%.6f, x[1]=%.6f",
-				 testIdx, testElem->vectorOffset, testVec->dim, testVec->x[0], testVec->x[1]);
-		}
-	}
-	
 	/* Mark as valid */
 	graph->valid = true;
 	
@@ -713,9 +633,6 @@ HnswShmLoad(Relation index)
 	
 	MemoryContextSwitchTo(oldCtx);
 	MemoryContextDelete(loadCtx);
-	
-	elog(LOG, "HnswShm: [PID %d] Successfully loaded %d elements, entry point at index %d, DSM handle=%u",
-		 MyProcPid, numElements, graph->entryPointIdx, dsm_segment_handle(segment));
 	
 	return graph;
 }
@@ -742,13 +659,10 @@ HnswShmGet(Relation index)
 	{
 		if (ValidateDsmSegment(shmHandle.segment, shmHandle.graph))
 		{
-			elog(LOG, "HnswShm: [PID %d] Using cached DSM for index %u", 
-				 MyProcPid, indexOid);
 			return shmHandle.graph;
 		}
 		else
 		{
-			elog(LOG, "HnswShm: [PID %d] Cached DSM is invalid, reloading", MyProcPid);
 			ResetShmHandle();
 		}
 	}
@@ -761,8 +675,6 @@ HnswShmGet(Relation index)
 	
 	if (storedHandle != 0)
 	{
-		elog(LOG, "HnswShm: [PID %d] Attempting to attach to existing DSM handle %u for index %u",
-			 MyProcPid, storedHandle, indexOid);
 		
 		PG_TRY();
 		{
@@ -783,15 +695,10 @@ HnswShmGet(Relation index)
 					shmHandle.attached = true;
 					shmHandleInitialized = true;
 					
-					elog(LOG, "HnswShm: [PID %d] Successfully attached to DSM, %d elements loaded",
-						 MyProcPid, graph->numElements);
-					
 					return graph;
 				}
 				else
 				{
-					elog(LOG, "HnswShm: [PID %d] Attached DSM is invalid, will create new",
-						 MyProcPid);
 					dsm_detach(segment);
 				}
 			}
@@ -799,16 +706,12 @@ HnswShmGet(Relation index)
 		PG_CATCH();
 		{
 			/* Attachment failed, will create new segment */
-			elog(LOG, "HnswShm: [PID %d] Failed to attach to DSM handle %u, will create new",
-				 MyProcPid, storedHandle);
 			FlushErrorState();
 		}
 		PG_END_TRY();
 	}
 	
 	/* No existing valid segment - create new one */
-	elog(LOG, "HnswShm: [PID %d] No valid existing DSM, creating new for index %u",
-		 MyProcPid, indexOid);
 	return HnswShmLoad(index);
 }
 
@@ -842,8 +745,6 @@ HnswShmIsAvailable(Relation index)
 void
 HnswShmInvalidate(Oid indexOid)
 {
-	elog(LOG, "HnswShm: [PID %d] Invalidating DSM for index %u",
-		 MyProcPid, indexOid);
 	
 	if (!shmHandleInitialized)
 		return;
@@ -855,8 +756,6 @@ HnswShmInvalidate(Oid indexOid)
 			SpinLockAcquire(&shmHandle.graph->lock);
 			shmHandle.graph->valid = false;
 			SpinLockRelease(&shmHandle.graph->lock);
-			
-			elog(LOG, "HnswShm: [PID %d] Marked DSM as invalid", MyProcPid);
 		}
 		
 		if (shmHandle.segment)
@@ -887,7 +786,6 @@ HnswShmGetEntryCandidate(HnswShmGraph *graph, HnswQuery *q,
 	HnswSearchCandidate *sc;
 	HnswShmElement *entryElem;
 	Datum		entryVec;
-	Vector	   *vec;
 	
 	if (graph->entryPointIdx < 0)
 		return NULL;
@@ -897,22 +795,7 @@ HnswShmGetEntryCandidate(HnswShmGraph *graph, HnswQuery *q,
 		return NULL;
 	
 	entryVec = HnswShmGetVector(graph, entryElem);
-	
-	/* DEBUG: Verify vector data in detail */
-	{
-		char *basePtr = (char *)graph;
-		char *vecPtr = basePtr + entryElem->vectorOffset;
-		uint32 rawHeader = *((uint32 *)vecPtr);
-		
-		vec = DatumGetVector(entryVec);
-		elog(LOG, "DIAG ENTRY: graph=%p, vectorOffset=%u, vecPtr=%p", 
-			 (void*)graph, entryElem->vectorOffset, (void*)vecPtr);
-		elog(LOG, "DIAG ENTRY: rawHeader=0x%08x (VARSIZE=%u), dim=%d", 
-			 rawHeader, (unsigned int)VARSIZE(vec), vec->dim);
-		elog(LOG, "DIAG ENTRY: x[0]=%.6f, x[1]=%.6f, x[2]=%.6f, x[127]=%.6f",
-			 vec->x[0], vec->x[1], vec->x[2], vec->x[127]);
-	}
-	
+
 	/* Calculate distance using HnswGetDistance to handle SQ8 vectors */
 	sc = palloc(sizeof(HnswSearchCandidate));
 	sc->distance = HnswGetDistance(q->value, entryVec, support);
@@ -920,8 +803,6 @@ HnswShmGetEntryCandidate(HnswShmGraph *graph, HnswQuery *q,
 	/* Store element index in the element pointer union */
 	/* We abuse the pointer field to store the index for shm mode */
 	sc->element.relptr.relptr_off = graph->entryPointIdx + 1;  /* +1 to avoid 0 */
-	
-	elog(LOG, "HnswShm EntryCandidate: distance=%.4f", sc->distance);
 	
 	return sc;
 }
