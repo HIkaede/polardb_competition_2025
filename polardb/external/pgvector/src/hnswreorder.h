@@ -113,7 +113,6 @@ void UnitHeapRemove(UnitHeap *heap, int vertexId);
 GorderContext *InitGorderContext(HnswBuildState *buildstate, int windowSize);
 void FreeGorderContext(GorderContext *ctx);
 void ExtractGraphStructure(GorderContext *ctx);
-void ApplyRNGPruning(GorderContext *ctx);
 void ComputeGorderOrdering(GorderContext *ctx);
 void ApplyReordering(GorderContext *ctx);
 int ComputeSiblingScore(GorderContext *ctx, int u, int v);
