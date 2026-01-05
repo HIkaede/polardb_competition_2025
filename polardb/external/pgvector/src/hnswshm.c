@@ -471,7 +471,6 @@ HnswShmLoad(Relation index)
 	
 	/* Create DSM segment */
 	segment = dsm_create(totalSize, 0);
-	dsm_pin_mapping(segment);
 	if (segment == NULL)
 	{
 		MemoryContextSwitchTo(oldCtx);
