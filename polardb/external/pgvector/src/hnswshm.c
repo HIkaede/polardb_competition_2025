@@ -928,8 +928,8 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 		bool		result_updated = false;
 		int			i;
 		
-		/* Standard HNSW termination: if current candidate is worse than worst in result set, stop */
-		if (c->distance > f->distance)
+		/* Standard HNSW termination: stop only when result set is already full */
+		if (c->distance > f->distance && wlen >= ef)
 			break;
 		
 		/* Patience-based early stopping: exit if stuck in local optimum */

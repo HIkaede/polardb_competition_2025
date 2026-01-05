@@ -160,6 +160,43 @@ ResumeScanItems(IndexScanDesc scan)
 }
 
 /*
+ * Resume scan at ground level with discarded candidates in shared memory path
+ */
+static List *
+ResumeScanItemsShm(IndexScanDesc scan, HnswShmGraph *shmGraph)
+{
+	HnswScanOpaque so = (HnswScanOpaque) scan->opaque;
+	Relation	index = scan->indexRelation;
+	List	   *ep = NIL;
+	int			batch_size = hnsw_ef_search;
+	int			patience;
+
+	if (shmGraph == NULL || !shmGraph->valid)
+		return NIL;
+
+	if (pairingheap_is_empty(so->discarded))
+		return NIL;
+
+	patience = HnswGetPatience(index);
+
+	/* Get next batch of candidates */
+	for (int i = 0; i < batch_size; i++)
+	{
+		HnswSearchCandidate *sc;
+
+		if (pairingheap_is_empty(so->discarded))
+			break;
+
+		sc = HnswGetSearchCandidate(w_node, pairingheap_remove_first(so->discarded));
+
+		ep = lappend(ep, sc);
+	}
+
+	return HnswShmSearchLayer(shmGraph, &so->q, ep, batch_size, 0, index, &so->support,
+							  shmGraph->m, &so->v, &so->discarded, false, &so->tuples, patience);
+}
+
+/*
  * Get scan value
  */
 static Datum
@@ -434,7 +471,10 @@ process_results:
 					so->w = ResumeScanItems(scan);
 					UnlockPage(scan->indexRelation, HNSW_SCAN_LOCK, ShareLock);
 				}
-				/* For shm path, no resume support yet - just return empty */
+				else if (shmGraph != NULL && shmGraph->valid)
+				{
+					so->w = ResumeScanItemsShm(scan, shmGraph);
+				}
 
 #if defined(HNSW_MEMORY)
 				ShowMemoryUsage(so);
