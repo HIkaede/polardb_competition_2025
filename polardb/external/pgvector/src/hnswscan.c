@@ -47,6 +47,7 @@ GetScanItemsShm(IndexScanDesc scan, Datum value)
 	}
 
 	q->value = value;
+	q->distance_fn = so->distance_fn;
 	so->m = shmGraph->m;
 
 	if (shmGraph->entryPointIdx < 0)
@@ -111,6 +112,7 @@ GetScanItems(IndexScanDesc scan, Datum value)
 	HnswGetMetaPageInfo(index, &m, &entryPoint, NULL);
 
 	q->value = value;
+	q->distance_fn = so->distance_fn;
 	so->m = m;
 
 	if (entryPoint == NULL)
@@ -252,6 +254,7 @@ hnswbeginscan(Relation index, int nkeys, int norderbys)
 
 	/* Set support functions */
 	HnswInitSupport(&so->support, index);
+	so->distance_fn = so->support.distance_fn;
 
 	/* Check if BQ filtering is enabled for this index */
 	so->bqEnabled = HnswIsBqEnabled(index);

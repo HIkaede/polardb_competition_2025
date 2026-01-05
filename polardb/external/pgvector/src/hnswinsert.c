@@ -433,6 +433,7 @@ GetUpdateIndex(HnswElement element, HnswElement newElement, float distance, int 
 		HnswQuery	q;
 
 		q.value = HnswGetValue(base, element);
+		q.distance_fn = support->distance_fn;
 
 		LoadElementsForInsert(neighbors, &q, &idx, index, support);
 
