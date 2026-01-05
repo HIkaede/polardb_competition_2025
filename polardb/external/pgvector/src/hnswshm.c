@@ -24,11 +24,41 @@
 #include "storage/shmem.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "common/hashfn.h"
 
 #include "hnsw.h"
 #include "hnswshm.h"
 #include "vector.h"
 #include "sq8utils.h"
+
+#if PG_VERSION_NUM < 170000
+static inline uint64
+murmurhash64(uint64 data)
+{
+	uint64		h = data;
+
+	h ^= h >> 33;
+	h *= 0xff51afd7ed558ccd;
+	h ^= h >> 33;
+	h *= 0xc4ceb9fe1a85ec53;
+	h ^= h >> 33;
+
+	return h;
+}
+#endif
+
+/*
+ * Hash function for element index (matches hnswutils.c hash_offset)
+ */
+static uint32
+shm_hash_idx(Size idx)
+{
+#if SIZEOF_SIZE_T == 8
+	return murmurhash64((uint64) idx);
+#else
+	return murmurhash32((uint32) idx);
+#endif
+}
 
 /*
  * Global shared memory handle cache (per-backend)
@@ -466,7 +496,7 @@ HnswShmLoad(Relation index)
 				OffsetNumber neighborOffno;
 				
 				/* Copy basic info */
-				shmElem->hash = etup->version;  /* Use version as pseudo-hash */
+				shmElem->hash = shm_hash_idx((Size)idx);  /* Use proper hash of element index */
 				shmElem->level = etup->level;
 				shmElem->deleted = etup->deleted;
 				shmElem->blkno = blkno;
