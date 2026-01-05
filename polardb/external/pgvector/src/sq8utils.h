@@ -70,7 +70,7 @@ float CosineDistanceSQ8ToVector(VectorSQ8 * a, Vector * b);
 /* AVX-512 VNNI optimized functions for variable dimensions (>= 64) */
 void QuantizeVectorDB(Vector * v, VectorSQ8_DB * out);
 void PrepareQueryVector(Vector * v, VectorSQ8_Query * out);
-float L2SquaredDistanceVNNI(const VectorSQ8_DB * db, const VectorSQ8_Query * query);
+float L2SquaredDistanceVNNI(const VectorSQ8 * db, const VectorSQ8_Query * query);
 
 /* HalfVector quantization functions */
 void QuantizeHalfVector(HalfVector * v, VectorSQ8 * out);
