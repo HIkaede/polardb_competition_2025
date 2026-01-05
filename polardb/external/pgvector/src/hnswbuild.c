@@ -1177,14 +1177,14 @@ hnswbuild(Relation heap, Relation index, IndexInfo *indexInfo)
 	result->index_tuples = buildstate.indtuples;
 
 	/* Preload to shared memory if shm=on */
-	// if (HnswShmEnabled(index))
-	// {
-	// 	HnswShmGraph *shmGraph = HnswShmLoad(index);
-	// 	if (shmGraph != NULL)
-	// 		elog(DEBUG1, "HnswBuild: Preloaded %d elements to shared memory", shmGraph->numElements);
-	// 	else
-	// 		elog(WARNING, "HnswBuild: Failed to preload to shared memory");
-	// }
+	if (HnswShmEnabled(index))
+	{
+		HnswShmGraph *shmGraph = HnswShmLoad(index);
+		if (shmGraph != NULL)
+			elog(DEBUG1, "HnswBuild: Preloaded %d elements to shared memory", shmGraph->numElements);
+		else
+			elog(WARNING, "HnswBuild: Failed to preload to shared memory");
+	}
 
 	return result;
 }
