@@ -52,7 +52,75 @@ murmurhash64(uint64 data)
 #endif
 
 /*
- * Hash function for element index (matches hnswutils.c hash_offset)
+ * Bitmap-based visited set for SHM search using generation counter
+ * Avoids allocation and zeroing on each search by using a generation marker
+ */
+typedef struct ShmVisitedBitmap
+{
+	uint32	   *gen;			/* Generation counter per element */
+	uint32		currentGen;		/* Current search generation */
+	int			numElements;
+} ShmVisitedBitmap;
+
+/* Thread-local visited bitmap, reused across searches */
+static ShmVisitedBitmap *shmVisited = NULL;
+static int shmVisitedCapacity = 0;
+
+static inline void
+ShmVisitedEnsureCapacity(int numElements)
+{
+	if (shmVisited == NULL || shmVisitedCapacity < numElements)
+	{
+		/* Allocate in TopMemoryContext to persist across queries */
+		MemoryContext oldCtx = MemoryContextSwitchTo(TopMemoryContext);
+		
+		if (shmVisited != NULL)
+		{
+			pfree(shmVisited->gen);
+			pfree(shmVisited);
+		}
+		
+		shmVisited = palloc(sizeof(ShmVisitedBitmap));
+		shmVisited->numElements = numElements;
+		shmVisited->gen = palloc(numElements * sizeof(uint32));
+		memset(shmVisited->gen, 0, numElements * sizeof(uint32));
+		shmVisited->currentGen = 0;
+		shmVisitedCapacity = numElements;
+		
+		MemoryContextSwitchTo(oldCtx);
+	}
+}
+
+static inline ShmVisitedBitmap *
+ShmVisitedReset(int numElements)
+{
+	ShmVisitedEnsureCapacity(numElements);
+	
+	/* Increment generation - if overflow, reset all */
+	shmVisited->currentGen++;
+	if (unlikely(shmVisited->currentGen == 0))
+	{
+		memset(shmVisited->gen, 0, shmVisited->numElements * sizeof(uint32));
+		shmVisited->currentGen = 1;
+	}
+	
+	return shmVisited;
+}
+
+static inline bool
+ShmVisitedTest(ShmVisitedBitmap *bm, int idx)
+{
+	return bm->gen[idx] == bm->currentGen;
+}
+
+static inline void
+ShmVisitedSet(ShmVisitedBitmap *bm, int idx)
+{
+	bm->gen[idx] = bm->currentGen;
+}
+
+/*
+ * Hash function for element index (used for element hash field)
  */
 static uint32
 shm_hash_idx(Size idx)
@@ -979,17 +1047,11 @@ HnswShmGetEntryCandidate(HnswShmGraph *graph, HnswQuery *q,
 }
 
 /*
- * Helper: Add to visited set (using element index as key)
- */
-static void
-ShmAddToVisited(visited_hash *v, int elemIdx, uint32 hash, bool *found)
-{
-	/* Use offset hash with element index as key */
-	offsethash_insert_hash(v->offsets, (Size)elemIdx, hash, found);
-}
-
-/*
  * Search layer in shared memory graph
+ * 
+ * Note: This function uses a bitmap for visited tracking instead of the
+ * visited_hash parameter, which is ignored. The bitmap is more efficient
+ * for dense integer keys (element indices 0 to numElements-1).
  */
 List *
 HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q, 
@@ -1004,7 +1066,7 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 	pairingheap *C;
 	pairingheap *W;
 	int			wlen = 0;
-	visited_hash vh;
+	ShmVisitedBitmap *visited;
 	ListCell   *lc2;
 	int			patience_limit = patience > 0 ? patience : HNSW_SEARCH_PATIENCE;
 	int			steps_without_improvement = 0;
@@ -1014,22 +1076,11 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 	uint64	   *query_bq = NULL;
 	int			bq_threshold = 0;
 	
-	if (v == NULL)
-	{
-		v = &vh;
-		initVisited = true;
-	}
+	/* Reset visited set using generation counter (no allocation/zeroing needed) */
+	visited = ShmVisitedReset(graph->numElements);
 	
-	if (initVisited)
-	{
-		/* Initialize visited hash using offset hash (element indices) */
-		v->offsets = offsethash_create(CurrentMemoryContext, 
-									   Min(ef * m * 2, graph->numElements),
-									   NULL);
-		
-		if (discarded != NULL)
-			*discarded = pairingheap_allocate(ShmCompareNearestCandidates, NULL);
-	}
+	if (discarded != NULL)
+		*discarded = pairingheap_allocate(ShmCompareNearestCandidates, NULL);
 	
 	/*
 	 * BQ filtering setup: Check if BQ filtering is applicable.
@@ -1096,13 +1147,13 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 	foreach(lc2, ep)
 	{
 		HnswSearchCandidate *sc = (HnswSearchCandidate *) lfirst(lc2);
-		bool found;
 		int elemIdx = sc->element.relptr.relptr_off - 1;
 		HnswShmElement *elem = HnswShmGetElement(graph, elemIdx);
 		
-		if (initVisited && elem)
+		if (elem)
 		{
-			ShmAddToVisited(v, elemIdx, elem->hash, &found);
+			/* Mark as visited */
+			ShmVisitedSet(visited, elemIdx);
 			
 			if (tuples != NULL)
 				(*tuples)++;
@@ -1146,7 +1197,6 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 		{
 			int neighborIdx = neighbors->indices[i];
 			HnswShmElement *neighborElem;
-			bool found;
 			Datum neighborVec;
 			double distance;
 			HnswSearchCandidate *sc;
@@ -1156,10 +1206,10 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 			if (neighborElem == NULL)
 				continue;
 			
-			/* Check if visited */
-			ShmAddToVisited(v, neighborIdx, neighborElem->hash, &found);
-			if (found)
+			/* Check if visited, skip if already seen */
+			if (ShmVisitedTest(visited, neighborIdx))
 				continue;
+			ShmVisitedSet(visited, neighborIdx);
 			
 			if (tuples != NULL)
 				(*tuples)++;
