@@ -347,6 +347,7 @@ HnswShmLoad(Relation index)
 	dsm_segment *segment;
 	HnswShmGraph *graph;
 	HnswShmElement *elements;
+	Size 		dsmSize;
 	Size		totalSize;
 	Size		currentOffset;
 	Size		vectorOffset;
@@ -421,8 +422,10 @@ HnswShmLoad(Relation index)
 	neighborsOffset = totalSize;
 	totalSize += MAXALIGN((sizeof(HnswShmNeighbors) + sizeof(uint32) * m * 2) * numElements * HNSW_SHM_MAX_LEVEL);
 	
+	dsmSize = (Size)8 * (Size)1024 * (Size)1024 * (Size)1024; // fixed to 8GB
+
 	/* Create DSM segment */
-	segment = dsm_create(totalSize, 0);
+	segment = dsm_create(dsmSize, 0);
 	dsm_pin_mapping(segment);
 	if (segment == NULL)
 	{
