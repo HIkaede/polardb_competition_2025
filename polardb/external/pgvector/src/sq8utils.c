@@ -269,13 +269,12 @@ PrepareQueryVector(Vector * v, VectorSQ8_Query * out)
  * Supports variable dimensions (must be >= 64, rounded to multiple of 64)
  */
 float
-L2SquaredDistanceVNNI(const VectorSQ8 * db, const VectorSQ8_Query * query)
+L2SquaredDistanceVNNI(const VectorSQ8 * db, int dim, float min_val, float scale, int32_t sum_q_u8, float term_b, int32_t offset_correction, const uint8_t * data)
 {
 	const uint8_t *db_data = db->data;
-	const uint8_t *q_data = query->data;
+	const uint8_t *q_data = data;
 	const __m512i signbit = _mm512_set1_epi8((char) 0x80);
 	__m512i		sum = _mm512_setzero_si512();
-	int			dim = db->dim;
 	int			full_blocks = dim / VNNI_BLOCK_SIZE;
 	int			tail = dim % VNNI_BLOCK_SIZE;
 	int			i;
@@ -313,21 +312,21 @@ L2SquaredDistanceVNNI(const VectorSQ8 * db, const VectorSQ8_Query * query)
 	 * offset_correction = 128 * sum(q_B)
 	 * Therefore: true_dot = sum(q_A * q_B)
 	 */
-	true_int_dot = _mm512_reduce_add_epi32(sum) + query->offset_correction;
+	true_int_dot = _mm512_reduce_add_epi32(sum) + offset_correction;
 
 	/*
 	 * Compute mixed correction term:
 	 * mixed = dim * min_A * min_B + min_A * scale_B * sum(q_B) + min_B * scale_A * sum(q_A)
 	 */
-	mixed = (float) dim * db->min * query->min_val +
-	db->min * query->scale * (float) query->sum_q_u8 +
-	query->min_val * db->scale * (float) db->sum_q_u8;
+	mixed = (float) dim * db->min * min_val +
+	db->min * scale * (float) sum_q_u8 +
+	min_val * db->scale * (float) db->sum_q_u8;
 
 	/* Compute real dot product in float */
-	real_dot = mixed + db->scale * query->scale * (float) true_int_dot;
+	real_dot = mixed + db->scale * scale * (float) true_int_dot;
 
 	/* Final distance: D^2 = term_a + term_b - 2 * (A·B) */
-	dist_sq = db->term_a + query->term_b - 2.0f * real_dot;
+	dist_sq = db->term_a + term_b - 2.0f * real_dot;
 
 	/* Ensure non-negative (handle numerical errors) */
 	return (dist_sq > 0.0f) ? dist_sq : 0.0f;
@@ -348,19 +347,8 @@ L2SquaredDistanceSQ8(VectorSQ8 * a, VectorSQ8 * b)
 
 	if (dim >= MIN_DIM_FOR_VNNI && physical_dim <= MAX_PHYSICAL_DIM)
 	{
-		VectorSQ8_Query query_vec;
-
-		/* Use precomputed metadata from VectorSQ8 */
-		query_vec.dim = dim;
-		query_vec.min_val = b->min;
-		query_vec.scale = b->scale;
-		query_vec.sum_q_u8 = b->sum_q_u8;
-		query_vec.term_b = b->term_a;  /* term_b = ||B||^2, same as term_a */
-		query_vec.offset_correction = 128 * b->sum_q_u8;
-		query_vec.data = b->data;  /* point to original uint8 data */
-
 		/* Use AVX-512 VNNI optimized distance calculation */
-		return L2SquaredDistanceVNNI(a, &query_vec);
+		return L2SquaredDistanceVNNI(a, dim, b->min, b->scale, b->sum_q_u8, b->term_a, 128 * b->sum_q_u8, b->data);
 	}
 
 	/* Scalar fallback for dimension (< 64 or > 256) or when VNNI not available
@@ -707,17 +695,13 @@ L2SquaredDistanceSQ8ToHalfVector(VectorSQ8 * a, HalfVector * b)
 		memset(&q_data[dim], 0, physical_dim - dim);
 
 		/* Prepare query vector (quantized HalfVector b) */
-		query_vec.dim = dim;
-		query_vec.min_val = min_b;
-		query_vec.scale = scale_b;
-		query_vec.sum_q_u8 = (int32_t)sum_q_b;
-		query_vec.term_b = (float)dim * min_b * min_b +
+		int32_t sum_q_b_int = (int32_t)sum_q_b;
+		float term_b = (float)dim * min_b * min_b +
 			scale_b * scale_b * (float)sum_q_b_sq +
 			2.0f * min_b * scale_b * (float)sum_q_b;
-		query_vec.offset_correction = 128 * (int32_t)sum_q_b;
-		query_vec.data = q_data;
+		int32_t offset_correction = 128 * sum_q_b_int;
 
-		return L2SquaredDistanceVNNI(a, &query_vec);
+		return L2SquaredDistanceVNNI(a, dim, min_b, scale_b, sum_q_b_int, term_b, offset_correction, q_data);
 	}
 
 	/* Scalar fallback using expanded formula: D^2 = ||A||^2 + ||B||^2 - 2(A·B) */
