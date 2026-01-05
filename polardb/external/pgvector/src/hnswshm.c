@@ -30,6 +30,8 @@
 #include "hnsw.h"
 #include "hnswshm.h"
 #include "vector.h"
+#include "halfvec.h"
+#include "halfutils.h"
 #include "sq8utils.h"
 #include "bqutils.h"
 
@@ -419,6 +421,12 @@ HnswShmLoad(Relation index)
 	HTAB	   *tidToIdx;
 	MemoryContext oldCtx;
 	MemoryContext loadCtx;
+	HnswSupport support;
+	bool		isHalfvec;
+
+	/* Get support functions to determine vector type */
+	HnswInitSupport(&support, index);
+	isHalfvec = support.is_halfvec;
 
 	/* Read metadata */
 	metaBuf = ReadBuffer(index, HNSW_METAPAGE_BLKNO);
@@ -524,6 +532,7 @@ HnswShmLoad(Relation index)
 	graph->bqOffset = bqOffset;
 	graph->bqNumBlocks = bqNumBlocks;
 	graph->bqEnabled = useBq;
+	graph->isHalfvec = isHalfvec;
 	graph->valid = false;  /* Set to true after loading completes */
 	graph->loadedTuples = numElements;
 	
@@ -619,20 +628,41 @@ HnswShmLoad(Relation index)
 				/* Generate and store BQ fingerprint for high-dimensional vectors */
 				if (useBq)
 				{
-					Vector	   *vecData = (Vector *) vec;
 					uint64	   *bqCode = (uint64 *) ((char *)graph + bqOff);
 					
 					shmElem->bqOffset = bqOff;
 					
-					/* Only generate BQ for regular vectors (not SQ8) */
-					if (vecData->unused == 0)
+					if (isHalfvec)
 					{
-						VectorToBinarySignature(vecData->x, dimensions, bqCode);
+						/* HalfVector type */
+						HalfVector *hvecData = (HalfVector *) vec;
+						
+						/* Only generate BQ for regular HalfVectors (not SQ8) */
+						if (hvecData->unused == 0)
+						{
+							HalfVectorToBinarySignature(hvecData, bqCode);
+						}
+						else
+						{
+							/* For SQ8 vectors, zero out the BQ code */
+							memset(bqCode, 0, bqNumBlocks * sizeof(uint64));
+						}
 					}
 					else
 					{
-						/* For SQ8 vectors, zero out the BQ code */
-						memset(bqCode, 0, bqNumBlocks * sizeof(uint64));
+						/* Regular Vector type */
+						Vector	   *vecData = (Vector *) vec;
+						
+						/* Only generate BQ for regular vectors (not SQ8) */
+						if (vecData->unused == 0)
+						{
+							VectorToBinarySignature(vecData->x, dimensions, bqCode);
+						}
+						else
+						{
+							/* For SQ8 vectors, zero out the BQ code */
+							memset(bqCode, 0, bqNumBlocks * sizeof(uint64));
+						}
 					}
 					
 					bqOff += MAXALIGN(bqNumBlocks * sizeof(uint64));
@@ -1018,21 +1048,43 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 
 		if (metric_compatible)
 		{
-			/* Get dimension from query vector */
-			Vector	   *qvec = DatumGetVector(q->value);
-			int			dim = qvec->dim;
-
-			/* Only use BQ if dimensions match and vector is not SQ8 */
-			if (dim == graph->dimensions && qvec->unused == 0)
+			if (graph->isHalfvec)
 			{
-				/* Compute query BQ signature */
-				query_bq = palloc(graph->bqNumBlocks * sizeof(uint64));
-				VectorToBinarySignature(qvec->x, dim, query_bq);
+				/* HalfVector type query */
+				HalfVector *qvec = DatumGetHalfVector(q->value);
+				int			dim = qvec->dim;
 
-				/* Calculate threshold: threshold = ratio * dimension */
-				bq_threshold = (int) (hnsw_bq_threshold_ratio * dim);
+				/* Only use BQ if dimensions match and vector is not SQ8 */
+				if (dim == graph->dimensions && qvec->unused == 0)
+				{
+					/* Compute query BQ signature */
+					query_bq = palloc(graph->bqNumBlocks * sizeof(uint64));
+					HalfVectorToBinarySignature(qvec, query_bq);
 
-				use_bq_filtering = true;
+					/* Calculate threshold: threshold = ratio * dimension */
+					bq_threshold = (int) (hnsw_bq_threshold_ratio * dim);
+
+					use_bq_filtering = true;
+				}
+			}
+			else
+			{
+				/* Regular Vector type query */
+				Vector	   *qvec = DatumGetVector(q->value);
+				int			dim = qvec->dim;
+
+				/* Only use BQ if dimensions match and vector is not SQ8 */
+				if (dim == graph->dimensions && qvec->unused == 0)
+				{
+					/* Compute query BQ signature */
+					query_bq = palloc(graph->bqNumBlocks * sizeof(uint64));
+					VectorToBinarySignature(qvec->x, dim, query_bq);
+
+					/* Calculate threshold: threshold = ratio * dimension */
+					bq_threshold = (int) (hnsw_bq_threshold_ratio * dim);
+
+					use_bq_filtering = true;
+				}
 			}
 		}
 	}

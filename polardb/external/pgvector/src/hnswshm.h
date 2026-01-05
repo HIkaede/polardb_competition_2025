@@ -63,6 +63,7 @@ typedef struct HnswShmGraph
 	/* BQ filtering parameters */
 	int			bqNumBlocks;		/* Number of uint64 blocks per BQ fingerprint */
 	bool		bqEnabled;			/* Whether BQ fingerprints are available */
+	bool		isHalfvec;			/* Whether vectors are HalfVector type */
 	
 	/* Synchronization (minimal for competition) */
 	slock_t		lock;				/* Spinlock for updates */
@@ -71,7 +72,7 @@ typedef struct HnswShmGraph
 	int64		loadedTuples;		/* Number of tuples when loaded */
 	
 	/* Padding to cache line boundary (64 bytes) */
-	char		padding[4];
+	char		padding[3];
 } HnswShmGraph;
 
 /*

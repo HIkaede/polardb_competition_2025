@@ -14,6 +14,7 @@
 #define BQUTILS_H
 
 #include "postgres.h"
+#include "halfvec.h"
 
 /*
  * Number of uint64 blocks needed to store a binary fingerprint for a given
@@ -35,6 +36,15 @@
  * @param out_code  Output uint64 array (must have BQ_BLOCKS_FOR_DIM(dim) elements)
  */
 extern void VectorToBinarySignature(const float *vector, int dim, uint64 *out_code);
+
+/*
+ * Convert a half vector to binary signature.
+ * Each bit represents sign: 1 if x[i] > 0, 0 otherwise.
+ *
+ * @param vector    Input HalfVector
+ * @param out_code  Output uint64 array (must have BQ_BLOCKS_FOR_DIM(dim) elements)
+ */
+extern void HalfVectorToBinarySignature(const HalfVector *vector, uint64 *out_code);
 
 /*
  * Compute Hamming distance between two binary codes.
