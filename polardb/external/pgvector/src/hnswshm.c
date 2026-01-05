@@ -28,6 +28,7 @@
 #include "hnsw.h"
 #include "hnswshm.h"
 #include "vector.h"
+#include "sq8utils.h"
 
 /*
  * Global shared memory handle cache (per-backend)
@@ -457,7 +458,7 @@ HnswShmLoad(Relation index)
 			if (HnswIsElementTuple(etup))
 			{
 				HnswShmElement *shmElem = &elements[idx];
-				Vector	   *vec;
+				void	   *vec;  /* Could be Vector or VectorSQ8 depending on unused field */
 				Size		vecSize;
 				int			i;
 				ItemPointerData *tids;
@@ -475,10 +476,16 @@ HnswShmLoad(Relation index)
 				if (etup->level > graph->maxLevel)
 					graph->maxLevel = etup->level;
 				
-				/* Copy vector - NOTE: data is flexible array member, use &etup->data */
-				vec = (Vector *) &etup->data;
+				/* 
+				 * Copy vector data - works for both Vector and VectorSQ8
+				 * The unused field in the vector header indicates the type:
+				 * - unused=0: regular Vector (float array)
+				 * - unused=1: VectorSQ8 (quantized uint8 array)
+				 * Both use VARSIZE for correct size determination.
+				 */
+				vec = (void *) &etup->data;
 				vecSize = VARSIZE(vec);
-
+				
 				shmElem->vectorOffset = vecOff;
 				memcpy((char *)graph + vecOff, vec, vecSize);
 				
@@ -888,17 +895,16 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 		int			cIdx = c->element.relptr.relptr_off - 1;
 		HnswShmElement *cElem;
 		HnswShmNeighbors *neighbors;
-		bool		improved = false;
+		bool		result_updated = false;
 		int			i;
 		
+		/* Standard HNSW termination: if current candidate is worse than worst in result set, stop */
 		if (c->distance > f->distance)
-		{
-			/* Early termination with patience */
-			steps_without_improvement++;
-			if (steps_without_improvement >= patience_limit)
-				break;
-			continue;
-		}
+			break;
+		
+		/* Patience-based early stopping: exit if stuck in local optimum */
+		if (steps_without_improvement >= patience_limit)
+			break;
 		
 		cElem = HnswShmGetElement(graph, cIdx);
 		if (cElem == NULL)
@@ -917,6 +923,7 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 			Datum neighborVec;
 			double distance;
 			HnswSearchCandidate *sc;
+			bool alwaysAdd = wlen < ef;
 			
 			neighborElem = HnswShmGetElement(graph, neighborIdx);
 			if (neighborElem == NULL)
@@ -936,7 +943,7 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 			
 			f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
 			
-			if (distance < f->distance || wlen < ef)
+			if (distance < f->distance || alwaysAdd)
 			{
 				sc = palloc(sizeof(HnswSearchCandidate));
 				sc->element.relptr.relptr_off = neighborIdx + 1;
@@ -944,23 +951,21 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 				
 				pairingheap_add(C, &sc->c_node);
 				pairingheap_add(W, &sc->w_node);
+				result_updated = true;
 				
 				if (neighborElem->heaptidsLength > 0)
-					wlen++;
-				
-				if (wlen > ef)
 				{
-					HnswSearchCandidate *removed = HnswGetSearchCandidate(w_node, pairingheap_remove_first(W));
-					HnswShmElement *removedElem = HnswShmGetElement(graph, removed->element.relptr.relptr_off - 1);
+					wlen++;
 					
-					if (removedElem && removedElem->heaptidsLength > 0)
-						wlen--;
-					
-					if (discarded != NULL)
-						pairingheap_add(*discarded, &removed->w_node);
+					/* No need to decrement wlen */
+					if (wlen > ef)
+					{
+						HnswSearchCandidate *removed = HnswGetSearchCandidate(w_node, pairingheap_remove_first(W));
+						
+						if (discarded != NULL)
+							pairingheap_add(*discarded, &removed->w_node);
+					}
 				}
-				
-				improved = true;
 			}
 			else if (discarded != NULL)
 			{
@@ -972,8 +977,11 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 			}
 		}
 		
-		if (improved)
+		/* Update patience based on whether result set was updated */
+		if (result_updated)
 			steps_without_improvement = 0;
+		else
+			steps_without_improvement++;
 	}
 	
 	/* Collect results from W */
@@ -992,7 +1000,7 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 			/* Store block/offset for result retrieval */
 			result->element.relptr.relptr_off = elemIdx + 1;
 			
-			w = lcons(result, w);
+			w = lappend(w, result);
 		}
 	}
 	
