@@ -271,6 +271,9 @@ typedef enum HnswDistType
 	HNSW_DIST_OTHER
 }			HnswDistType;
 
+struct HnswSupport;
+typedef double (*HnswDistanceFn)(Datum a, Datum b, const struct HnswSupport *support);
+
 typedef struct HnswSupport
 {
 	FmgrInfo   *procinfo;
@@ -279,11 +282,13 @@ typedef struct HnswSupport
 	bool		is_sq8;
 	bool		is_halfvec;
 	HnswDistType distType;
+	HnswDistanceFn distance_fn;
 }			HnswSupport;
 
 typedef struct HnswQuery
 {
 	Datum		value;
+	HnswDistanceFn distance_fn;
 }			HnswQuery;
 
 typedef struct HnswBuildState
@@ -402,6 +407,7 @@ typedef struct HnswScanOpaqueData
 	double		previousDistance;
 	Size		maxMemory;
 	MemoryContext tmpCtx;
+	HnswDistanceFn distance_fn;
 
 	/* Support functions */
 	HnswSupport support;
@@ -467,7 +473,7 @@ bool		HnswInsertTupleOnDisk(Relation index, HnswSupport * support, Datum value, 
 void		HnswUpdateNeighborsOnDisk(Relation index, HnswSupport * support, HnswElement e, int m, bool checkExisting, bool building);
 void		HnswLoadElementFromTuple(HnswElement element, HnswElementTuple etup, bool loadHeaptids, bool loadVec);
 void		HnswLoadElement(HnswElement element, double *distance, HnswQuery * q, Relation index, HnswSupport * support, bool loadVec, double *maxDistance);
-double		HnswGetDistance(Datum a, Datum b, HnswSupport * support);
+double		HnswGetDistance(Datum a, Datum b, const HnswSupport * support);
 bool		HnswFormIndexValue(Datum *out, Datum *values, bool *isnull, const HnswTypeInfo * typeInfo, HnswSupport * support);
 void		HnswSetElementTuple(char *base, HnswElementTuple etup, HnswElement element);
 void		HnswUpdateConnection(char *base, HnswNeighborArray * neighbors, HnswElement newElement, float distance, int lm, int *updateIdx, Relation index, HnswSupport * support);
