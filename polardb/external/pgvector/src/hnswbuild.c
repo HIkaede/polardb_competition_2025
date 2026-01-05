@@ -349,12 +349,28 @@ FindDuplicateInMemory(char *base, HnswElement element)
 {
 	HnswNeighborArray *neighbors = HnswGetNeighbors(base, element, 0);
 	Datum		value = HnswGetValue(base, element);
+	int			i;
+	HnswElement nextElement;
+	Datum		nextValue;
 
-	for (int i = 0; i < neighbors->length; i++)
+	for (i = 0; i < neighbors->length; i++)
 	{
 		HnswCandidate *neighbor = &neighbors->items[i];
 		HnswElement neighborElement = HnswPtrAccess(base, neighbor->element);
-		Datum		neighborValue = HnswGetValue(base, neighborElement);
+		Datum		neighborValue;
+
+		/* Prefetch next neighbor's element data */
+		if (i + 1 < neighbors->length)
+		{
+			nextElement = HnswPtrAccess(base, neighbors->items[i + 1].element);
+			__builtin_prefetch(nextElement, 0, 3);
+			/* Also prefetch the value datum if available */
+			nextValue = HnswGetValue(base, nextElement);
+			if (DatumGetPointer(nextValue) != NULL)
+				__builtin_prefetch(DatumGetPointer(nextValue), 0, 3);
+		}
+
+		neighborValue = HnswGetValue(base, neighborElement);
 
 		/* Exit early since ordered by distance */
 		if (!datumIsEqual(value, neighborValue, false, -1))
@@ -386,21 +402,36 @@ AddElementInMemory(char *base, HnswGraph * graph, HnswElement element)
 static void
 UpdateNeighborsInMemory(char *base, HnswSupport * support, HnswElement e, int m)
 {
-	for (int lc = e->level; lc >= 0; lc--)
+	int			lc;
+	HnswElement nextElement;
+	Datum		nextValue;
+
+	for (lc = e->level; lc >= 0; lc--)
 	{
 		int			lm = HnswGetLayerM(m, lc);
 		Size		neighborsSize = HNSW_NEIGHBOR_ARRAY_SIZE(lm);
 		HnswNeighborArray *neighbors = palloc(neighborsSize);
+		int			i;
 
 		/* Copy neighbors to local memory */
 		LWLockAcquire(&e->lock, LW_SHARED);
 		memcpy(neighbors, HnswGetNeighbors(base, e, lc), neighborsSize);
 		LWLockRelease(&e->lock);
 
-		for (int i = 0; i < neighbors->length; i++)
+		for (i = 0; i < neighbors->length; i++)
 		{
 			HnswCandidate *hc = &neighbors->items[i];
 			HnswElement neighborElement = HnswPtrAccess(base, hc->element);
+
+			/* Prefetch next neighbor's element and value */
+			if (i + 1 < neighbors->length)
+			{
+				nextElement = HnswPtrAccess(base, neighbors->items[i + 1].element);
+				__builtin_prefetch(nextElement, 0, 3);
+				nextValue = HnswGetValue(base, nextElement);
+				if (DatumGetPointer(nextValue) != NULL)
+					__builtin_prefetch(DatumGetPointer(nextValue), 0, 3);
+			}
 
 			/* Keep scan-build happy on Mac x86-64 */
 			Assert(neighborElement);

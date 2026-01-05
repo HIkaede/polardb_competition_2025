@@ -941,6 +941,9 @@ HnswLoadUnvisitedFromMemory(char *base, HnswElement element, HnswUnvisited * unv
 {
 	/* Get the neighborhood at layer lc */
 	HnswNeighborArray *neighborhood = HnswGetNeighbors(base, element, lc);
+	int			i;
+	HnswElement nextElement;
+	Datum		nextValue;
 
 	/* Copy neighborhood to local memory */
 	LWLockAcquire(&element->lock, LW_SHARED);
@@ -949,10 +952,21 @@ HnswLoadUnvisitedFromMemory(char *base, HnswElement element, HnswUnvisited * unv
 
 	*unvisitedLength = 0;
 
-	for (int i = 0; i < localNeighborhood->length; i++)
+	for (i = 0; i < localNeighborhood->length; i++)
 	{
 		HnswCandidate *hc = &localNeighborhood->items[i];
 		bool		found;
+
+		/* Prefetch next candidate's element and value */
+		if (i + 1 < localNeighborhood->length)
+		{
+			nextElement = HnswPtrAccess(base, localNeighborhood->items[i + 1].element);
+			__builtin_prefetch(nextElement, 0, 3);
+			/* Prefetch the vector value if available */
+			nextValue = HnswGetValue(base, nextElement);
+			if (DatumGetPointer(nextValue) != NULL)
+				__builtin_prefetch(DatumGetPointer(nextValue), 0, 3);
+		}
 
 		AddToVisited(base, v, hc->element, true, &found);
 
@@ -1044,6 +1058,8 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 	bool		inMemory = index == NULL;
 	int			patience_limit = patience > 0 ? patience : HNSW_SEARCH_PATIENCE;
 	int			steps_without_improvement = 0;
+	HnswElement nextElement;
+	Datum		nextValue;
 
 	if (v == NULL)
 	{
@@ -1126,6 +1142,16 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 			bool		alwaysAdd = wlen < ef;
 
 			f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
+
+			/* Prefetch next unvisited element's data for in-memory case */
+			if (inMemory && i + 1 < unvisitedLength)
+			{
+				nextElement = unvisited[i + 1].element;
+				__builtin_prefetch(nextElement, 0, 3);
+				nextValue = HnswGetValue(base, nextElement);
+				if (DatumGetPointer(nextValue) != NULL)
+					__builtin_prefetch(DatumGetPointer(nextValue), 0, 3);
+			}
 
 			if (inMemory)
 			{
