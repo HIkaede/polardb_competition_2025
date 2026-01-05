@@ -311,7 +311,7 @@ FlushPages(HnswBuildState * buildstate)
 	 * so elements are written to disk in the optimal order.
 	 * This avoids the need to move data after it's written.
 	 */
-	HnswGorderReorder(buildstate);
+	//HnswGorderReorder(buildstate);
 
 	CreateGraphPages(buildstate);
 	WriteNeighborTuples(buildstate);
