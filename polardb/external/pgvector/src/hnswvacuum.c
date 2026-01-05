@@ -187,6 +187,7 @@ NeedsUpdated(HnswVacuumState * vacuumstate, HnswElement element)
 
 /*
  * Repair graph for a single element
+ *
  */
 static void
 RepairGraphElement(HnswVacuumState * vacuumstate, HnswElement element, HnswElement entryPoint)
@@ -197,10 +198,11 @@ RepairGraphElement(HnswVacuumState * vacuumstate, HnswElement element, HnswEleme
 	Page		page;
 	GenericXLogState *state;
 	int			m = vacuumstate->m;
+	int			dim = vacuumstate->dimensions;
 	int			efConstruction = vacuumstate->efConstruction;
 	BufferAccessStrategy bas = vacuumstate->bas;
 	HnswNeighborTuple ntup = vacuumstate->ntup;
-	Size		ntupSize = HNSW_NEIGHBOR_TUPLE_SIZE(element->level, m);
+	Size		ntupSize = HNSW_NEIGHBOR_TUPLE_SIZE_BQ(element->level, m, dim);
 	char	   *base = NULL;
 
 	/* Skip if element is entry point */
@@ -219,7 +221,7 @@ RepairGraphElement(HnswVacuumState * vacuumstate, HnswElement element, HnswEleme
 
 	/* Update neighbor tuple */
 	/* Do this before getting page to minimize locking */
-	HnswSetNeighborTuple(base, ntup, element, m);
+	HnswSetNeighborTuple(base, ntup, element, m, dim);
 
 	/* Get neighbor page */
 	buf = ReadBufferExtended(index, MAIN_FORKNUM, element->neighborPage, RBM_NORMAL, bas);
@@ -597,8 +599,8 @@ InitVacuumState(HnswVacuumState * vacuumstate, IndexVacuumInfo *info, IndexBulkD
 
 	HnswInitSupport(&vacuumstate->support, index);
 
-	/* Get m from metapage */
-	HnswGetMetaPageInfo(index, &vacuumstate->m, NULL);
+	/* Get m and dimensions from metapage */
+	HnswGetMetaPageInfo(index, &vacuumstate->m, NULL, &vacuumstate->dimensions);
 
 	/* Create hash table */
 	vacuumstate->deleted = tidhash_create(CurrentMemoryContext, 256, NULL);

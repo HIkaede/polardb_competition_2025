@@ -12,6 +12,7 @@
 #include "utils/sampling.h"
 #include "vector.h"
 #include "sq8utils.h"
+#include "bqutils.h"
 
 #define HNSW_MAX_DIM 2000
 #define HNSW_MAX_NNZ 1000
@@ -68,6 +69,49 @@
 #define HNSW_ELEMENT_TUPLE_SIZE(size)	MAXALIGN(offsetof(HnswElementTupleData, data) + (size))
 #define HNSW_NEIGHBOR_TUPLE_SIZE(level, m)	MAXALIGN(offsetof(HnswNeighborTupleData, indextids) + ((level) + 2) * (m) * sizeof(ItemPointerData))
 
+/*
+ * Calculate neighbor tuple size with BQ fingerprints.
+ * Layout: [Header] [ItemPointerData array] [uint64 BQ codes array]
+ * The BQ codes section stores one fingerprint per neighbor.
+ */
+#define HNSW_NEIGHBOR_TUPLE_SIZE_BQ(level, m, dim) \
+	MAXALIGN(offsetof(HnswNeighborTupleData, indextids) + \
+			 ((level) + 2) * (m) * sizeof(ItemPointerData) + \
+			 ((level) + 2) * (m) * BQ_FINGERPRINT_SIZE(dim))
+
+/*
+ * Accessor macro for BQ code of neighbor at specified index.
+ * Returns pointer to uint64 array containing the BQ fingerprint.
+ *
+ * Memory layout:
+ * +------------------+
+ * | type (uint8)     |
+ * | version (uint8)  |
+ * | count (uint16)   |
+ * +------------------+
+ * | indextids[0]     |  <- ItemPointerData (6 bytes each)
+ * | indextids[1]     |
+ * | ...              |
+ * | indextids[n-1]   |
+ * +------------------+
+ * | bq_codes[0]      |  <- uint64 array (BQ_BLOCKS_FOR_DIM(dim) * 8 bytes each)
+ * | bq_codes[1]      |
+ * | ...              |
+ * | bq_codes[n-1]    |
+ * +------------------+
+ *
+ * @param ntup   Pointer to HnswNeighborTupleData
+ * @param m      M parameter (number of connections per layer)
+ * @param level  Level of the element
+ * @param index  Index of the neighbor (0-based)
+ * @param dim    Vector dimension
+ */
+#define HnswNeighborTupleGetBqCode(ntup, m, level, index, dim) \
+	((uint64 *)((char *)(ntup) + \
+				MAXALIGN(offsetof(HnswNeighborTupleData, indextids) + \
+						 ((level) + 2) * (m) * sizeof(ItemPointerData)) + \
+				(index) * BQ_FINGERPRINT_SIZE(dim)))
+
 #define HNSW_NEIGHBOR_ARRAY_SIZE(lm)	(offsetof(HnswNeighborArray, items) + sizeof(HnswCandidate) * (lm))
 
 #define HnswPageGetOpaque(page)	((HnswPageOpaque) PageGetSpecialPointer(page))
@@ -120,6 +164,7 @@ extern int	hnsw_ef_search;
 extern int	hnsw_iterative_scan;
 extern int	hnsw_max_scan_tuples;
 extern double hnsw_scan_mem_multiplier;
+extern double hnsw_bq_threshold_ratio;
 extern int	hnsw_lock_tranche_id;
 
 typedef enum HnswIterativeScanMode
@@ -337,8 +382,12 @@ typedef struct HnswMetaPageData
 	int16		entryLevel;
 	BlockNumber insertPage;
 	uint32		shmHandle;		/* DSM handle for shared memory graph */
-	uint32		_padding;		/* Alignment padding */
+	uint16		flags;			/* Feature flags (e.g., BQ enabled) */
+	uint16		_padding;		/* Alignment padding */
 }			HnswMetaPageData;
+
+/* Feature flags for HnswMetaPageData.flags */
+#define HNSW_FLAG_BQ_ENABLED	0x0001	/* Index contains BQ fingerprints */
 
 typedef HnswMetaPageData * HnswMetaPage;
 
@@ -406,6 +455,9 @@ typedef struct HnswScanOpaqueData
 	/* Support functions */
 	HnswSupport support;
 
+	/* BQ filtering state */
+	bool		bqEnabled;		/* Whether index has BQ fingerprints */
+
 	/* Shared memory scan state */
 	HTAB	   *shmElemUsage;	/* Track HeapTID usage per element (local) */
 }			HnswScanOpaqueData;
@@ -424,6 +476,7 @@ typedef struct HnswVacuumState
 	int			m;
 	int			efConstruction;
 	int			patience;
+	int			dimensions;
 
 	/* Support functions */
 	HnswSupport support;
@@ -450,16 +503,17 @@ bool		HnswCheckNorm(HnswSupport * support, Datum value);
 Buffer		HnswNewBuffer(Relation index, ForkNumber forkNum);
 void		HnswInitPage(Buffer buf, Page page);
 void		HnswInit(void);
-List	   *HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation index, HnswSupport * support, int m, bool inserting, HnswElement skipElement, visited_hash * v, pairingheap **discarded, bool initVisited, int64 *tuples, int patience);
+List	   *HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation index, HnswSupport * support, int m, bool inserting, HnswElement skipElement, visited_hash * v, pairingheap **discarded, bool initVisited, int64 *tuples, int patience, bool bqEnabled);
 HnswElement HnswGetEntryPoint(Relation index);
-void		HnswGetMetaPageInfo(Relation index, int *m, HnswElement * entryPoint);
+void		HnswGetMetaPageInfo(Relation index, int *m, HnswElement * entryPoint, int *dimensions);
+bool		HnswIsBqEnabled(Relation index);
 void	   *HnswAlloc(HnswAllocator * allocator, Size size);
 HnswElement HnswInitElement(char *base, ItemPointer tid, int m, double ml, int maxLevel, HnswAllocator * alloc);
 HnswElement HnswInitElementFromBlock(BlockNumber blkno, OffsetNumber offno);
 void		HnswFindElementNeighbors(char *base, HnswElement element, HnswElement entryPoint, Relation index, HnswSupport * support, int m, int efConstruction, bool existing, int patience);
 HnswSearchCandidate *HnswEntryCandidate(char *base, HnswElement em, HnswQuery * q, Relation rel, HnswSupport * support, bool loadVec);
 void		HnswUpdateMetaPage(Relation index, int updateEntry, HnswElement entryPoint, BlockNumber insertPage, ForkNumber forkNum, bool building);
-void		HnswSetNeighborTuple(char *base, HnswNeighborTuple ntup, HnswElement e, int m);
+void		HnswSetNeighborTuple(char *base, HnswNeighborTuple ntup, HnswElement e, int m, int dim);
 void		HnswAddHeapTid(HnswElement element, ItemPointer heaptid);
 HnswNeighborArray *HnswInitNeighborArray(int lm, HnswAllocator * allocator);
 void		HnswInitNeighbors(char *base, HnswElement element, int m, HnswAllocator * alloc);

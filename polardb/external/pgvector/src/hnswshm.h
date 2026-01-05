@@ -58,6 +58,11 @@ typedef struct HnswShmGraph
 	Size		neighborsOffset;	/* Offset to neighbors data */
 	Size		vectorsOffset;		/* Offset to vector data */
 	Size		heaptidsOffset;		/* Offset to HeapTID data */
+	Size		bqOffset;			/* Offset to BQ fingerprints data */
+	
+	/* BQ filtering parameters */
+	int			bqNumBlocks;		/* Number of uint64 blocks per BQ fingerprint */
+	bool		bqEnabled;			/* Whether BQ fingerprints are available */
 	
 	/* Synchronization (minimal for competition) */
 	slock_t		lock;				/* Spinlock for updates */
@@ -66,7 +71,7 @@ typedef struct HnswShmGraph
 	int64		loadedTuples;		/* Number of tuples when loaded */
 	
 	/* Padding to cache line boundary (64 bytes) */
-	char		padding[16];
+	char		padding[4];
 } HnswShmGraph;
 
 /*
@@ -91,6 +96,7 @@ typedef struct HnswShmElement
 	/* Offsets relative to graph base */
 	Size		vectorOffset;		/* Offset to vector data */
 	Size		heaptidsOffset;		/* Offset to HeapTID array */
+	Size		bqOffset;			/* Offset to BQ fingerprint (0 if not available) */
 	
 	/* Neighbor offsets for each level (up to HNSW_SHM_MAX_LEVEL levels) */
 	Size		neighborOffsets[HNSW_SHM_MAX_LEVEL];
@@ -166,6 +172,15 @@ static inline ItemPointerData *
 HnswShmGetHeapTids(HnswShmGraph *graph, HnswShmElement *elem)
 {
 	return (ItemPointerData *) HnswShmGetPtr(graph, elem->heaptidsOffset);
+}
+
+/* Get BQ fingerprint for element */
+static inline uint64 *
+HnswShmGetBqCode(HnswShmGraph *graph, HnswShmElement *elem)
+{
+	if (elem->bqOffset == 0)
+		return NULL;
+	return (uint64 *) HnswShmGetPtr(graph, elem->bqOffset);
 }
 
 /*

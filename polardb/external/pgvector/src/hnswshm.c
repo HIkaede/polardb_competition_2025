@@ -31,6 +31,7 @@
 #include "hnswshm.h"
 #include "vector.h"
 #include "sq8utils.h"
+#include "bqutils.h"
 
 #if PG_VERSION_NUM < 170000
 static inline uint64
@@ -245,6 +246,7 @@ HnswShmEstimateSize(Relation index)
 	Page		page;
 	HnswMetaPage metap;
 	int			m;
+	int			dimensions;
 	Size		size;
 	MemoryContext estCtx;
 	MemoryContext oldCtx;
@@ -259,6 +261,7 @@ HnswShmEstimateSize(Relation index)
 	metap = HnswPageGetMeta(page);
 	
 	m = metap->m;
+	dimensions = metap->dimensions;
 	
 	UnlockReleaseBuffer(buf);
 
@@ -281,6 +284,14 @@ HnswShmEstimateSize(Relation index)
 	size += stats.vectorsSize;
 	size = MAXALIGN(size);
 	size += MAXALIGN(sizeof(ItemPointerData) * HNSW_HEAPTIDS) * numElements;
+
+	/* BQ fingerprints (only for high-dimensional vectors) */
+	if (dimensions >= 64)
+	{
+		int bqNumBlocks = BQ_BLOCKS_FOR_DIM(dimensions);
+		size = MAXALIGN(size);
+		size += MAXALIGN(bqNumBlocks * sizeof(uint64)) * numElements;
+	}
 
 	/* Neighbors */
 	size = MAXALIGN(size);
@@ -446,6 +457,12 @@ HnswShmLoad(Relation index)
 		return NULL;
 	}
 	
+	/* BQ filtering setup - only for high-dimensional vectors */
+	bool		useBq = (dimensions >= 64);
+	int			bqNumBlocks = useBq ? BQ_BLOCKS_FOR_DIM(dimensions) : 0;
+	Size		bqOffset = 0;
+	Size		bqOff = 0;
+	
 	/* Calculate total size needed using collected stats */
 	totalSize = MAXALIGN(sizeof(HnswShmGraph));
 
@@ -461,6 +478,14 @@ HnswShmLoad(Relation index)
 	totalSize = MAXALIGN(totalSize);
 	heaptidsOffset = totalSize;
 	totalSize += MAXALIGN(sizeof(ItemPointerData) * HNSW_HEAPTIDS) * numElements;
+
+	/* BQ fingerprints offset (only for high-dimensional vectors) */
+	if (useBq)
+	{
+		totalSize = MAXALIGN(totalSize);
+		bqOffset = totalSize;
+		totalSize += MAXALIGN(bqNumBlocks * sizeof(uint64)) * numElements;
+	}
 
 	/* Neighbors offset (per-element levels only) */
 	totalSize = MAXALIGN(totalSize);
@@ -497,6 +522,9 @@ HnswShmLoad(Relation index)
 	graph->vectorsOffset = vectorOffset;
 	graph->heaptidsOffset = heaptidsOffset;
 	graph->neighborsOffset = neighborsOffset;
+	graph->bqOffset = bqOffset;
+	graph->bqNumBlocks = bqNumBlocks;
+	graph->bqEnabled = useBq;
 	graph->valid = false;  /* Set to true after loading completes */
 	graph->loadedTuples = numElements;
 	
@@ -512,6 +540,7 @@ HnswShmLoad(Relation index)
 	
 	vecOff = vectorOffset;
 	tidOff = heaptidsOffset;
+	bqOff = bqOffset;
 	nbrOff = neighborsOffset;
 	
 	for (blkno = HNSW_HEAD_BLKNO; blkno < nblocks; blkno++)
@@ -587,6 +616,32 @@ HnswShmLoad(Relation index)
 						break;
 				}
 				tidOff += MAXALIGN(sizeof(ItemPointerData) * HNSW_HEAPTIDS);
+				
+				/* Generate and store BQ fingerprint for high-dimensional vectors */
+				if (useBq)
+				{
+					Vector	   *vecData = (Vector *) vec;
+					uint64	   *bqCode = (uint64 *) ((char *)graph + bqOff);
+					
+					shmElem->bqOffset = bqOff;
+					
+					/* Only generate BQ for regular vectors (not SQ8) */
+					if (vecData->unused == 0)
+					{
+						VectorToBinarySignature(vecData->x, dimensions, bqCode);
+					}
+					else
+					{
+						/* For SQ8 vectors, zero out the BQ code */
+						memset(bqCode, 0, bqNumBlocks * sizeof(uint64));
+					}
+					
+					bqOff += MAXALIGN(bqNumBlocks * sizeof(uint64));
+				}
+				else
+				{
+					shmElem->bqOffset = 0;
+				}
 				
 				/* Initialize neighbor offsets to 0 */
 				for (i = 0; i <= cappedLevel; i++)
@@ -925,6 +980,11 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 	int			patience_limit = patience > 0 ? patience : HNSW_SEARCH_PATIENCE;
 	int			steps_without_improvement = 0;
 	
+	/* BQ filtering variables */
+	bool		use_bq_filtering = false;
+	uint64	   *query_bq = NULL;
+	int			bq_threshold = 0;
+	
 	if (v == NULL)
 	{
 		v = &vh;
@@ -940,6 +1000,42 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 		
 		if (discarded != NULL)
 			*discarded = pairingheap_allocate(ShmCompareNearestCandidates, NULL);
+	}
+	
+	/*
+	 * BQ filtering setup: Check if BQ filtering is applicable.
+	 * BQ filtering is enabled when:
+	 * - Graph has BQ fingerprints (bqEnabled flag)
+	 * - hnsw_bq_threshold_ratio > 0
+	 * - Distance metric is compatible (IP, NEG_IP, or COSINE)
+	 * - Query value is not NULL
+	 */
+	if (graph->bqEnabled && hnsw_bq_threshold_ratio > 0.0 && DatumGetPointer(q->value) != NULL)
+	{
+		/* Check distance metric compatibility */
+		bool		metric_compatible = (support->distType == HNSW_DIST_IP ||
+										 support->distType == HNSW_DIST_NEG_IP ||
+										 support->distType == HNSW_DIST_COSINE);
+
+		if (metric_compatible)
+		{
+			/* Get dimension from query vector */
+			Vector	   *qvec = DatumGetVector(q->value);
+			int			dim = qvec->dim;
+
+			/* Only use BQ if dimensions match and vector is not SQ8 */
+			if (dim == graph->dimensions && qvec->unused == 0)
+			{
+				/* Compute query BQ signature */
+				query_bq = palloc(graph->bqNumBlocks * sizeof(uint64));
+				VectorToBinarySignature(qvec->x, dim, query_bq);
+
+				/* Calculate threshold: threshold = ratio * dimension */
+				bq_threshold = (int) (hnsw_bq_threshold_ratio * dim);
+
+				use_bq_filtering = true;
+			}
+		}
 	}
 	
 	C = pairingheap_allocate(ShmCompareNearestCandidates, NULL);
@@ -1017,6 +1113,22 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 			if (tuples != NULL)
 				(*tuples)++;
 			
+			/*
+			 * BQ filtering: Skip computing full distance if Hamming distance
+			 * exceeds the threshold. This is a fast approximation check.
+			 */
+			if (use_bq_filtering)
+			{
+				uint64	   *neighbor_bq = HnswShmGetBqCode(graph, neighborElem);
+				
+				if (neighbor_bq != NULL && 
+					BqShouldSkipNeighbor(query_bq, neighbor_bq, graph->bqNumBlocks, bq_threshold))
+				{
+					/* Skip this neighbor - BQ filtering says it's unlikely to be close */
+					continue;
+				}
+			}
+			
 			/* Compute distance using HnswGetDistance to handle SQ8 vectors */
 			neighborVec = HnswShmGetVector(graph, neighborElem);
 			distance = HnswGetDistance(q->value, neighborVec, support);
@@ -1083,6 +1195,10 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 			w = lappend(w, result);
 		}
 	}
+	
+	/* Cleanup BQ filtering memory */
+	if (query_bq != NULL)
+		pfree(query_bq);
 	
 	return w;
 }

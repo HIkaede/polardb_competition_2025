@@ -384,7 +384,7 @@ HnswInitElementFromBlock(BlockNumber blkno, OffsetNumber offno)
  * Get the metapage info
  */
 void
-HnswGetMetaPageInfo(Relation index, int *m, HnswElement * entryPoint)
+HnswGetMetaPageInfo(Relation index, int *m, HnswElement * entryPoint, int *dimensions)
 {
 	Buffer		buf;
 	Page		page;
@@ -400,6 +400,9 @@ HnswGetMetaPageInfo(Relation index, int *m, HnswElement * entryPoint)
 
 	if (m != NULL)
 		*m = metap->m;
+
+	if (dimensions != NULL)
+		*dimensions = metap->dimensions;
 
 	if (entryPoint != NULL)
 	{
@@ -423,9 +426,39 @@ HnswGetEntryPoint(Relation index)
 {
 	HnswElement entryPoint;
 
-	HnswGetMetaPageInfo(index, NULL, &entryPoint);
+	HnswGetMetaPageInfo(index, NULL, &entryPoint, NULL);
 
 	return entryPoint;
+}
+
+/*
+ * Check if BQ filtering is enabled for this index
+ *
+ * Returns true if the index was built with BQ fingerprints,
+ * false for old indexes without BQ support.
+ */
+bool
+HnswIsBqEnabled(Relation index)
+{
+	Buffer		buf;
+	Page		page;
+	HnswMetaPage metap;
+	bool		bqEnabled;
+
+	buf = ReadBuffer(index, HNSW_METAPAGE_BLKNO);
+	LockBuffer(buf, BUFFER_LOCK_SHARE);
+	page = BufferGetPage(buf);
+	metap = HnswPageGetMeta(page);
+
+	if (unlikely(metap->magicNumber != HNSW_MAGIC_NUMBER))
+		elog(ERROR, "hnsw index is not valid");
+
+	/* Check if BQ flag is set in metapage flags */
+	bqEnabled = (metap->flags & HNSW_FLAG_BQ_ENABLED) != 0;
+
+	UnlockReleaseBuffer(buf);
+
+	return bqEnabled;
 }
 
 /*
@@ -539,11 +572,15 @@ HnswSetElementTuple(char *base, HnswElementTuple etup, HnswElement element)
 
 /*
  * Set neighbor tuple
+ *
+ * When dim > 0, also generates and stores BQ fingerprints for each neighbor.
+ * The fingerprints are stored after the indextids array in the tuple.
  */
 void
-HnswSetNeighborTuple(char *base, HnswNeighborTuple ntup, HnswElement e, int m)
+HnswSetNeighborTuple(char *base, HnswNeighborTuple ntup, HnswElement e, int m, int dim)
 {
 	int			idx = 0;
+	int			num_blocks = (dim > 0) ? BQ_BLOCKS_FOR_DIM(dim) : 0;
 
 	ntup->type = HNSW_NEIGHBOR_TUPLE_TYPE;
 
@@ -554,7 +591,7 @@ HnswSetNeighborTuple(char *base, HnswNeighborTuple ntup, HnswElement e, int m)
 
 		for (int i = 0; i < lm; i++)
 		{
-			ItemPointer indextid = &ntup->indextids[idx++];
+			ItemPointer indextid = &ntup->indextids[idx];
 
 			if (i < neighbors->length)
 			{
@@ -562,9 +599,30 @@ HnswSetNeighborTuple(char *base, HnswNeighborTuple ntup, HnswElement e, int m)
 				HnswElement hce = HnswPtrAccess(base, hc->element);
 
 				ItemPointerSet(indextid, hce->blkno, hce->offno);
+
+				/* Generate and store BQ fingerprint if dimension is provided */
+				if (dim > 0)
+				{
+					uint64	   *bq_code = HnswNeighborTupleGetBqCode(ntup, m, e->level, idx, dim);
+					Datum		value = HnswGetValue(base, hce);
+					Vector	   *vec = DatumGetVector(value);
+
+					VectorToBinarySignature(vec->x, dim, bq_code);
+				}
 			}
 			else
+			{
 				ItemPointerSetInvalid(indextid);
+
+				/* Zero out BQ fingerprint for invalid neighbors */
+				if (dim > 0)
+				{
+					uint64	   *bq_code = HnswNeighborTupleGetBqCode(ntup, m, e->level, idx, dim);
+
+					memset(bq_code, 0, num_blocks * sizeof(uint64));
+				}
+			}
+			idx++;
 		}
 	}
 
@@ -1027,10 +1085,104 @@ HnswLoadUnvisitedFromDisk(HnswElement element, HnswUnvisited * unvisited, int *u
 }
 
 /*
+ * Load neighbor TIDs and BQ fingerprints from disk
+ *
+ * Returns true if successful, false if the neighbor tuple has been modified.
+ * When bq_codes is not NULL, also copies the BQ fingerprints for the neighbors.
+ */
+static bool
+HnswLoadNeighborTidsAndBq(HnswElement element, ItemPointerData *indextids, uint64 *bq_codes,
+						  Relation index, int m, int lm, int lc, int dim)
+{
+	Buffer		buf;
+	Page		page;
+	HnswNeighborTuple ntup;
+	int			start;
+	int			num_blocks = BQ_BLOCKS_FOR_DIM(dim);
+
+	buf = ReadBuffer(index, element->neighborPage);
+	LockBuffer(buf, BUFFER_LOCK_SHARE);
+	page = BufferGetPage(buf);
+
+	ntup = (HnswNeighborTuple) PageGetItem(page, PageGetItemId(page, element->neighborOffno));
+
+	/*
+	 * Ensure the neighbor tuple has not been deleted or replaced between
+	 * index scan iterations
+	 */
+	if (ntup->version != element->version || ntup->count != (element->level + 2) * m)
+	{
+		UnlockReleaseBuffer(buf);
+		return false;
+	}
+
+	/* Copy TIDs to minimize lock time */
+	start = (element->level - lc) * m;
+	memcpy(indextids, ntup->indextids + start, lm * sizeof(ItemPointerData));
+
+	/* Copy BQ fingerprints if requested */
+	if (bq_codes != NULL)
+	{
+		for (int i = 0; i < lm; i++)
+		{
+			if (!ItemPointerIsValid(&indextids[i]))
+				break;
+
+			uint64	   *src_bq = HnswNeighborTupleGetBqCode(ntup, m, element->level, start + i, dim);
+
+			memcpy(bq_codes + i * num_blocks, src_bq, num_blocks * sizeof(uint64));
+		}
+	}
+
+	UnlockReleaseBuffer(buf);
+	return true;
+}
+
+/*
+ * Load unvisited neighbors from disk with BQ fingerprints
+ *
+ * This function loads both TIDs and BQ fingerprints for neighbors.
+ * The bq_codes array must have space for lm * num_blocks uint64 values.
+ * The unvisited_bq_indices array stores the original indices for BQ lookup.
+ */
+static void
+HnswLoadUnvisitedFromDiskWithBq(HnswElement element, HnswUnvisited * unvisited, int *unvisitedLength,
+								int *unvisited_bq_indices, uint64 *bq_codes,
+								visited_hash * v, Relation index, int m, int lm, int lc, int dim)
+{
+	ItemPointerData indextids[HNSW_MAX_M * 2];
+
+	*unvisitedLength = 0;
+
+	if (!HnswLoadNeighborTidsAndBq(element, indextids, bq_codes, index, m, lm, lc, dim))
+		return;
+
+	for (int i = 0; i < lm; i++)
+	{
+		ItemPointer indextid = &indextids[i];
+		bool		found;
+
+		if (!ItemPointerIsValid(indextid))
+			break;
+
+		tidhash_insert(v->tids, *indextid, &found);
+
+		if (!found)
+		{
+			int			idx = *unvisitedLength;
+
+			unvisited[idx].indextid = *indextid;
+			unvisited_bq_indices[idx] = i;
+			(*unvisitedLength)++;
+		}
+	}
+}
+
+/*
  * Algorithm 2 from paper
  */
 List *
-HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation index, HnswSupport * support, int m, bool inserting, HnswElement skipElement, visited_hash * v, pairingheap **discarded, bool initVisited, int64 *tuples, int patience)
+HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation index, HnswSupport * support, int m, bool inserting, HnswElement skipElement, visited_hash * v, pairingheap **discarded, bool initVisited, int64 *tuples, int patience, bool bqEnabled)
 {
 	List	   *w = NIL;
 	pairingheap *C = pairingheap_allocate(CompareNearestCandidates, NULL);
@@ -1046,6 +1198,15 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 	bool		inMemory = index == NULL;
 	int			patience_limit = patience > 0 ? patience : HNSW_SEARCH_PATIENCE;
 	int			steps_without_improvement = 0;
+
+	/* BQ filtering variables */
+	bool		use_bq_filtering = false;
+	uint64	   *query_bq = NULL;
+	uint64	   *neighbor_bq_codes = NULL;
+	int		   *unvisited_bq_indices = NULL;
+	int			num_blocks = 0;
+	int			bq_threshold = 0;
+	int			dim = 0;
 
 	if (v == NULL)
 	{
@@ -1066,6 +1227,55 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 	{
 		neighborhoodSize = HNSW_NEIGHBOR_ARRAY_SIZE(lm);
 		localNeighborhood = palloc(neighborhoodSize);
+	}
+
+	/*
+	 * BQ filtering setup: Check if BQ filtering is applicable.
+	 * BQ filtering is enabled when:
+	 * - Not in-memory (disk-based search)
+	 * - Index was built with BQ fingerprints (bqEnabled flag)
+	 * - hnsw_bq_threshold_ratio > 0
+	 * - Distance metric is compatible (IP, NEG_IP, or COSINE)
+	 * - Query value is not NULL
+	 * - Dimension >= 64 (BQ filtering is not effective for low-dim vectors)
+	 */
+	if (!inMemory && bqEnabled && hnsw_bq_threshold_ratio > 0.0 && DatumGetPointer(q->value) != NULL)
+	{
+		/* Check distance metric compatibility */
+		bool		metric_compatible = (support->distType == HNSW_DIST_IP ||
+										 support->distType == HNSW_DIST_NEG_IP ||
+										 support->distType == HNSW_DIST_COSINE);
+
+		if (metric_compatible)
+		{
+			/* Get dimension from query vector */
+			Vector	   *qvec = DatumGetVector(q->value);
+
+			dim = qvec->dim;
+
+			/*
+			 * Only enable BQ filtering for high-dimensional vectors (>= 64).
+			 * For low-dimensional vectors, BQ filtering can be too aggressive
+			 * and cause recall loss because the threshold becomes too small.
+			 */
+			if (dim >= 64)
+			{
+				num_blocks = BQ_BLOCKS_FOR_DIM(dim);
+
+				/* Compute query BQ signature */
+				query_bq = palloc(BQ_FINGERPRINT_SIZE(dim));
+				VectorToBinarySignature(qvec->x, dim, query_bq);
+
+				/* Calculate threshold: threshold = ratio * dimension */
+				bq_threshold = (int) (hnsw_bq_threshold_ratio * dim);
+
+				/* Allocate space for neighbor BQ codes and indices */
+				neighbor_bq_codes = palloc(lm * num_blocks * sizeof(uint64));
+				unvisited_bq_indices = palloc(lm * sizeof(int));
+
+				use_bq_filtering = true;
+			}
+		}
 	}
 
 	/* Add entry points to v, C, and W */
@@ -1113,6 +1323,8 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 
 		if (inMemory)
 			HnswLoadUnvisitedFromMemory(base, cElement, unvisited, &unvisitedLength, v, lc, localNeighborhood, neighborhoodSize);
+		else if (use_bq_filtering)
+			HnswLoadUnvisitedFromDiskWithBq(cElement, unvisited, &unvisitedLength, unvisited_bq_indices, neighbor_bq_codes, v, index, m, lm, lc, dim);
 		else
 			HnswLoadUnvisitedFromDisk(cElement, unvisited, &unvisitedLength, v, index, m, lm, lc);
 
@@ -1139,6 +1351,20 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 				ItemPointer indextid = &unvisited[i].indextid;
 				BlockNumber blkno = ItemPointerGetBlockNumber(indextid);
 				OffsetNumber offno = ItemPointerGetOffsetNumber(indextid);
+
+				/*
+				 * BQ filtering: Skip loading the full vector if Hamming distance
+				 * exceeds the threshold. This avoids expensive page reads for
+				 * neighbors that are unlikely to be nearest neighbors.
+				 */
+				if (use_bq_filtering)
+				{
+					int			bq_idx = unvisited_bq_indices[i];
+					uint64	   *neighbor_bq = neighbor_bq_codes + bq_idx * num_blocks;
+
+					if (BqShouldSkipNeighbor(query_bq, neighbor_bq, num_blocks, bq_threshold))
+						continue;
+				}
 
 				/* Avoid any allocations if not adding */
 				eElement = NULL;
@@ -1204,6 +1430,14 @@ HnswSearchLayer(char *base, HnswQuery * q, List *ep, int ef, int lc, Relation in
 
 		w = lappend(w, sc);
 	}
+
+	/* Cleanup BQ filtering memory */
+	if (query_bq != NULL)
+		pfree(query_bq);
+	if (neighbor_bq_codes != NULL)
+		pfree(neighbor_bq_codes);
+	if (unvisited_bq_indices != NULL)
+		pfree(unvisited_bq_indices);
 
 	return w;
 }
@@ -1525,7 +1759,7 @@ HnswFindElementNeighbors(char *base, HnswElement element, HnswElement entryPoint
 	/* 1st phase: greedy search to insert level */
 	for (int lc = entryLevel; lc >= level + 1; lc--)
 	{
-		w = HnswSearchLayer(base, &q, ep, 1, lc, index, support, m, true, skipElement, NULL, NULL, true, NULL, patience);
+		w = HnswSearchLayer(base, &q, ep, 1, lc, index, support, m, true, skipElement, NULL, NULL, true, NULL, patience, false);
 		ep = w;
 	}
 
@@ -1544,7 +1778,7 @@ HnswFindElementNeighbors(char *base, HnswElement element, HnswElement entryPoint
 		List	   *lw = NIL;
 		ListCell   *lc2;
 
-		w = HnswSearchLayer(base, &q, ep, efConstruction, lc, index, support, m, true, skipElement, NULL, NULL, true, NULL, patience);
+		w = HnswSearchLayer(base, &q, ep, efConstruction, lc, index, support, m, true, skipElement, NULL, NULL, true, NULL, patience, false);
 
 		/* Convert search candidates to candidates */
 		foreach(lc2, w)
