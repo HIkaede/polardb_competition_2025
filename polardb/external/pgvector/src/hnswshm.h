@@ -70,10 +70,9 @@ typedef struct HnswShmGraph
 } HnswShmGraph;
 
 /*
- * HnswShmElement - Compact element representation in shared memory
+ * HnswShmElement - Element representation in shared memory
  * 
  * Uses offsets instead of pointers for position-independent access.
- * Designed to be exactly 64 bytes for cache line alignment.
  */
 typedef struct HnswShmElement
 {
@@ -90,12 +89,11 @@ typedef struct HnswShmElement
 	uint16		_padding2;
 	
 	/* Offsets relative to graph base */
-	uint32		vectorOffset;		/* Offset to vector data */
-	uint32		heaptidsOffset;		/* Offset to HeapTID array */
+	Size		vectorOffset;		/* Offset to vector data */
+	Size		heaptidsOffset;		/* Offset to HeapTID array */
 	
 	/* Neighbor offsets for each level (up to HNSW_SHM_MAX_LEVEL levels) */
-	/* Using 32-bit offsets to save space */
-	uint32		neighborOffsets[HNSW_SHM_MAX_LEVEL];
+	Size		neighborOffsets[HNSW_SHM_MAX_LEVEL];
 	
 } HnswShmElement;
 

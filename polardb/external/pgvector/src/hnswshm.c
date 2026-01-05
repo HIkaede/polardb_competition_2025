@@ -22,6 +22,7 @@
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
 #include "storage/shmem.h"
+#include "utils/hsearch.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "common/hashfn.h"
@@ -166,6 +167,17 @@ typedef struct TidIdxEntry
 	int idx;
 } TidIdxEntry;
 
+/* Per-element size summary collected while building the TID map */
+typedef struct HnswShmSizeStats
+{
+	Size		vectorsSize;    /* total aligned vector payload */
+	Size		neighborsSize;  /* total aligned neighbor arrays */
+	int			maxLevel;       /* observed max level */
+} HnswShmSizeStats;
+
+/* Forward declaration for sizing helpers */
+static HTAB *BuildTidToIdxMap(Relation index, int m, int *numElements, HnswShmSizeStats *stats);
+
 /* Maximum number of cached indexes (simple fixed array) */
 #define HNSW_SHM_MAX_INDEXES 16
 
@@ -233,11 +245,12 @@ HnswShmEstimateSize(Relation index)
 	Page		page;
 	HnswMetaPage metap;
 	int			m;
-	int			dimensions;
-	Size		numElements;
 	Size		size;
-	Size		vectorSize;
-	Size		neighborsSize;
+	MemoryContext estCtx;
+	MemoryContext oldCtx;
+	HnswShmSizeStats stats;
+	HTAB	   *tidToIdx;
+	int			numElements;
 	
 	/* Read metadata */
 	buf = ReadBuffer(index, HNSW_METAPAGE_BLKNO);
@@ -246,32 +259,40 @@ HnswShmEstimateSize(Relation index)
 	metap = HnswPageGetMeta(page);
 	
 	m = metap->m;
-	dimensions = metap->dimensions;
 	
 	UnlockReleaseBuffer(buf);
-	
-	/* Estimate element count from relation size */
-	numElements = RelationGetNumberOfBlocks(index) * 2;  /* rough estimate */
-	
-	/* Calculate sizes */
+
+	/* Use the same sizing pass as load to avoid overestimation */
+	estCtx = AllocSetContextCreate(CurrentMemoryContext,
+								 "HnswShmEstimate",
+								 ALLOCSET_SMALL_SIZES);
+	oldCtx = MemoryContextSwitchTo(estCtx);
+
+	memset(&stats, 0, sizeof(stats));
+	tidToIdx = BuildTidToIdxMap(index, m, &numElements, &stats);
+
 	/* Header */
 	size = MAXALIGN(sizeof(HnswShmGraph));
-	
+
 	/* Elements array */
 	size += MAXALIGN(sizeof(HnswShmElement) * numElements);
-	
-	/* Neighbors: each element has level+1 neighbor arrays */
-	/* Worst case: all at max level with 2*m neighbors per level */
-	neighborsSize = (sizeof(HnswShmNeighbors) + sizeof(uint32) * m * 2) * numElements * 2;
-	size += MAXALIGN(neighborsSize);
-	
-	/* Vectors: use SQ8 vector size (uint8 per dimension + header with min/scale/term_a/sum) */
-	vectorSize = VECTOR_SQ8_SIZE(dimensions) * numElements;
-	size += MAXALIGN(vectorSize);
-	
-	/* HeapTIDs */
-	size += MAXALIGN(sizeof(ItemPointerData) * HNSW_HEAPTIDS * numElements);
-	
+
+	/* Vectors and HeapTIDs */
+	size += stats.vectorsSize;
+	size = MAXALIGN(size);
+	size += MAXALIGN(sizeof(ItemPointerData) * HNSW_HEAPTIDS) * numElements;
+
+	/* Neighbors */
+	size = MAXALIGN(size);
+	size += stats.neighborsSize;
+	size = MAXALIGN(size);
+
+	if (tidToIdx)
+		hash_destroy(tidToIdx);
+
+	MemoryContextSwitchTo(oldCtx);
+	MemoryContextDelete(estCtx);
+
 	return size;
 }
 
@@ -279,7 +300,7 @@ HnswShmEstimateSize(Relation index)
  * Build TID to index mapping by scanning all element pages
  */
 static HTAB *
-BuildTidToIdxMap(Relation index, int *numElements)
+BuildTidToIdxMap(Relation index, int m, int *numElements, HnswShmSizeStats *stats)
 {
 	HASHCTL		hashctl;
 	HTAB	   *tidToIdx;
@@ -323,11 +344,31 @@ BuildTidToIdxMap(Relation index, int *numElements)
 			{
 				ItemPointerData tid;
 				TidIdxEntry *entry;
-				bool found;
+				bool		found;
+				int			lc;
+				int			cappedLevel;
 				
 				ItemPointerSet(&tid, blkno, off);
 				entry = hash_search(tidToIdx, &tid, HASH_ENTER, &found);
 				entry->idx = idx++;
+
+				/* Collect per-element size information in the same pass */
+				if (stats)
+				{
+					Size	vecSize;
+					void   *vec = (void *) &etup->data;
+					
+					vecSize = VARSIZE(vec);
+					stats->vectorsSize += MAXALIGN(vecSize);
+					
+					cappedLevel = Min((int) etup->level, HNSW_SHM_MAX_LEVEL - 1);
+					stats->maxLevel = Max(stats->maxLevel, cappedLevel);
+					for (lc = cappedLevel; lc >= 0; lc--)
+					{
+						int lm = HnswGetLayerM(m, lc);
+						stats->neighborsSize += MAXALIGN(sizeof(HnswShmNeighbors) + sizeof(uint32) * lm);
+					}
+				}
 			}
 		}
 		
@@ -392,7 +433,10 @@ HnswShmLoad(Relation index)
 	oldCtx = MemoryContextSwitchTo(loadCtx);
 	
 	/* Build TID to index mapping */
-	tidToIdx = BuildTidToIdxMap(index, &numElements);
+	HnswShmSizeStats stats;
+
+	memset(&stats, 0, sizeof(stats));
+	tidToIdx = BuildTidToIdxMap(index, m, &numElements, &stats);
 	
 	if (numElements == 0)
 	{
@@ -402,24 +446,28 @@ HnswShmLoad(Relation index)
 		return NULL;
 	}
 	
-	/* Calculate total size needed */
+	/* Calculate total size needed using collected stats */
 	totalSize = MAXALIGN(sizeof(HnswShmGraph));
-	
+
 	/* Elements offset */
 	currentOffset = totalSize;
 	totalSize += MAXALIGN(sizeof(HnswShmElement) * numElements);
-	
-	/* Vectors offset */
+
+	/* Vectors offset (actual payload sizes) */
 	vectorOffset = totalSize;
-	totalSize += MAXALIGN((VARHDRSZ + sizeof(float) * dimensions + 16) * numElements);
-	
+	totalSize += stats.vectorsSize;
+
 	/* HeapTIDs offset */
+	totalSize = MAXALIGN(totalSize);
 	heaptidsOffset = totalSize;
-	totalSize += MAXALIGN(sizeof(ItemPointerData) * HNSW_HEAPTIDS * numElements);
-	
-	/* Neighbors offset - estimate generously */
+	totalSize += MAXALIGN(sizeof(ItemPointerData) * HNSW_HEAPTIDS) * numElements;
+
+	/* Neighbors offset (per-element levels only) */
+	totalSize = MAXALIGN(totalSize);
 	neighborsOffset = totalSize;
-	totalSize += MAXALIGN((sizeof(HnswShmNeighbors) + sizeof(uint32) * m * 2) * numElements * HNSW_SHM_MAX_LEVEL);
+	totalSize += stats.neighborsSize;
+
+	totalSize = MAXALIGN(totalSize);
 	
 	/* Create DSM segment */
 	segment = dsm_create(totalSize, 0);
@@ -443,6 +491,7 @@ HnswShmLoad(Relation index)
 	graph->numElements = numElements;
 	graph->m = m;
 	graph->dimensions = dimensions;
+	graph->maxLevel = stats.maxLevel;
 	graph->totalSize = totalSize;
 	graph->elementsOffset = currentOffset;
 	graph->vectorsOffset = vectorOffset;
@@ -495,17 +544,19 @@ HnswShmLoad(Relation index)
 				ItemPointerData *tids;
 				BlockNumber neighborPage;
 				OffsetNumber neighborOffno;
+				int			elementLevel = etup->level;
+				int			cappedLevel = Min(elementLevel, HNSW_SHM_MAX_LEVEL - 1);
 				
 				/* Copy basic info */
 				shmElem->hash = shm_hash_idx((Size)idx);  /* Use proper hash of element index */
-				shmElem->level = etup->level;
+				shmElem->level = cappedLevel;
 				shmElem->deleted = etup->deleted;
 				shmElem->blkno = blkno;
 				shmElem->offno = off;
 				
 				/* Track max level */
-				if (etup->level > graph->maxLevel)
-					graph->maxLevel = etup->level;
+				if (cappedLevel > graph->maxLevel)
+					graph->maxLevel = cappedLevel;
 				
 				/* 
 				 * Copy vector data - works for both Vector and VectorSQ8
@@ -538,10 +589,8 @@ HnswShmLoad(Relation index)
 				tidOff += MAXALIGN(sizeof(ItemPointerData) * HNSW_HEAPTIDS);
 				
 				/* Initialize neighbor offsets to 0 */
-				for (i = 0; i <= shmElem->level && i < HNSW_SHM_MAX_LEVEL; i++)
-				{
+				for (i = 0; i <= cappedLevel; i++)
 					shmElem->neighborOffsets[i] = 0;
-				}
 				
 				/* 
 				 * KEY FIX: Use neighbortid to find the correct neighbor tuple
@@ -581,10 +630,10 @@ HnswShmLoad(Relation index)
 							int lc;
 							
 							/* Load neighbors for each level */
-							for (lc = shmElem->level; lc >= 0; lc--)
+							for (lc = cappedLevel; lc >= 0; lc--)
 							{
 								int lm = HnswGetLayerM(m, lc);
-								int start = (shmElem->level - lc) * m;
+								int start = (elementLevel - lc) * m;
 								HnswShmNeighbors *shmNbrs;
 								int count = 0;
 								
