@@ -31,6 +31,8 @@ GetScanItemsShm(IndexScanDesc scan, Datum value)
 	HnswSupport *support = &so->support;
 	HnswShmGraph *shmGraph;
 	HnswSearchCandidate *entrySc;
+	HnswShmElement *entryElem;
+	int			startLevel;
 	List	   *ep;
 	List	   *w;
 	HnswQuery  *q = &so->q;
@@ -59,10 +61,16 @@ GetScanItemsShm(IndexScanDesc scan, Datum value)
 		return NIL;
 	}
 
+	/* Start from the entry element's actual level to avoid needless upper-layer scans */
+	entryElem = HnswShmGetElement(shmGraph, entrySc->element.relptr.relptr_off - 1);
+	startLevel = shmGraph->maxLevel;
+	if (entryElem != NULL)
+		startLevel = Min((int) entryElem->level, shmGraph->maxLevel);
+
 	ep = list_make1(entrySc);
 
 	/* Search upper layers */
-	for (int lc = shmGraph->maxLevel; lc >= 1; lc--)
+	for (int lc = startLevel; lc >= 1; lc--)
 	{
 		w = HnswShmSearchLayer(shmGraph, q, ep, 1, lc, index, support, 
 							   shmGraph->m, NULL, NULL, true, NULL, patience);
