@@ -1004,6 +1004,17 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 			HnswSearchCandidate *sc;
 			bool alwaysAdd = wlen < ef;
 			
+			/* Prefetch next neighbor for better cache performance */
+			if (i + 1 < neighbors->count)
+			{
+				int nextIdx = neighbors->indices[i + 1];
+				HnswShmElement *nextElem = HnswShmGetElement(graph, nextIdx);
+				if (nextElem)
+				{
+					__builtin_prefetch(nextElem, 0, 3);  /* Read prefetch with high locality */
+				}
+			}
+			
 			neighborElem = HnswShmGetElement(graph, neighborIdx);
 			if (neighborElem == NULL)
 				continue;
