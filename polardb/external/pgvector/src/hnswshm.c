@@ -943,30 +943,49 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 	
 	C = pairingheap_allocate(ShmCompareNearestCandidates, NULL);
 	W = pairingheap_allocate(ShmCompareFurthestCandidates, NULL);
-	
-	/* Add entry points */
+
+	/* Add entry points with prefetching */
 	foreach(lc2, ep)
 	{
 		HnswSearchCandidate *sc = (HnswSearchCandidate *) lfirst(lc2);
 		bool found;
 		int elemIdx = sc->element.relptr.relptr_off - 1;
 		HnswShmElement *elem = HnswShmGetElement(graph, elemIdx);
-		
+
+		/* Prefetch next entry point if available */
+		if (lnext(ep, lc2) != NULL)
+		{
+			HnswSearchCandidate *nextSc = (HnswSearchCandidate *) lfirst(lnext(ep, lc2));
+			int nextElemIdx = nextSc->element.relptr.relptr_off - 1;
+			HnswShmElement *nextElem = HnswShmGetElement(graph, nextElemIdx);
+			if (nextElem)
+			{
+				__builtin_prefetch(nextElem, 0, 1);
+			}
+		}
+
 		if (initVisited && elem)
 		{
 			ShmAddToVisited(v, elemIdx, elem->hash, &found);
-			
+
 			if (tuples != NULL)
 				(*tuples)++;
 		}
-		
+
 		pairingheap_add(C, &sc->c_node);
 		pairingheap_add(W, &sc->w_node);
-		
+
 		if (elem && elem->heaptidsLength > 0)
 			wlen++;
 	}
 	
+	/* Prefetch first W element for early access */
+	if (!pairingheap_is_empty(W))
+	{
+		HnswSearchCandidate *firstW = HnswGetSearchCandidate(w_node, pairingheap_first(W));
+		__builtin_prefetch(firstW, 0, 0);
+	}
+
 	while (!pairingheap_is_empty(C))
 	{
 		HnswSearchCandidate *c = HnswGetSearchCandidate(c_node, pairingheap_remove_first(C));
@@ -976,24 +995,47 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 		HnswShmNeighbors *neighbors;
 		bool		result_updated = false;
 		int			i;
-		
+
 		/* Standard HNSW termination: stop only when result set is already full */
 		if (c->distance > f->distance && wlen >= ef)
 			break;
-		
+
 		/* Patience-based early stopping: exit if stuck in local optimum */
 		if (steps_without_improvement >= patience_limit)
 			break;
-		
+
 		cElem = HnswShmGetElement(graph, cIdx);
 		if (cElem == NULL)
 			continue;
-		
+
+		/* Prefetch the next candidate in C while processing current one */
+		if (!pairingheap_is_empty(C))
+		{
+			HnswSearchCandidate *nextC = HnswGetSearchCandidate(c_node, pairingheap_first(C));
+			int nextCIdx = nextC->element.relptr.relptr_off - 1;
+			HnswShmElement *nextCElem = HnswShmGetElement(graph, nextCIdx);
+			if (nextCElem)
+			{
+				__builtin_prefetch(nextCElem, 0, 1);
+			}
+		}
+
 		neighbors = HnswShmGetNeighbors(graph, cElem, lc);
 		if (neighbors == NULL)
 			continue;
-		
-		/* Process neighbors */
+
+		/* Prefetch the first neighbor's element if available */
+		if (neighbors->count > 0)
+		{
+			int firstNeighborIdx = neighbors->indices[0];
+			HnswShmElement *firstNeighborElem = HnswShmGetElement(graph, firstNeighborIdx);
+			if (firstNeighborElem)
+			{
+				__builtin_prefetch(firstNeighborElem, 0, 3);
+			}
+		}
+
+		/* Process neighbors with aggressive prefetching */
 		for (i = 0; i < neighbors->count; i++)
 		{
 			int neighborIdx = neighbors->indices[i];
@@ -1003,34 +1045,57 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 			double distance;
 			HnswSearchCandidate *sc;
 			bool alwaysAdd = wlen < ef;
-			
-			/* Prefetch next neighbor for better cache performance */
+
+			/* Aggressive prefetch: prefetch next 2 neighbors ahead */
 			if (i + 1 < neighbors->count)
 			{
 				int nextIdx = neighbors->indices[i + 1];
 				HnswShmElement *nextElem = HnswShmGetElement(graph, nextIdx);
 				if (nextElem)
 				{
-					__builtin_prefetch(nextElem, 0, 3);  /* Read prefetch with high locality */
+					/* Prefetch element structure */
+					__builtin_prefetch(nextElem, 0, 3);
+
+					/* Also prefetch the vector data for next neighbor */
+					if (nextElem->vectorOffset > 0)
+					{
+						char *nextVec = (char *)graph + nextElem->vectorOffset;
+						__builtin_prefetch(nextVec, 0, 3);
+					}
 				}
 			}
-			
+
+			/* Prefetch the neighbor after next (i+2) if available */
+			if (i + 2 < neighbors->count)
+			{
+				int nextNextIdx = neighbors->indices[i + 2];
+				HnswShmElement *nextNextElem = HnswShmGetElement(graph, nextNextIdx);
+				if (nextNextElem)
+				{
+					__builtin_prefetch(nextNextElem, 0, 1);
+				}
+			}
+
 			neighborElem = HnswShmGetElement(graph, neighborIdx);
 			if (neighborElem == NULL)
 				continue;
-			
+
 			/* Check if visited */
 			ShmAddToVisited(v, neighborIdx, neighborElem->hash, &found);
 			if (found)
 				continue;
-			
+
 			if (tuples != NULL)
 				(*tuples)++;
-			
+
 			/* Compute distance using HnswGetDistance to handle SQ8 vectors */
 			neighborVec = HnswShmGetVector(graph, neighborElem);
+
+			/* Prefetch vector data for faster distance computation */
+			__builtin_prefetch(DatumGetPointer(neighborVec), 0, 3);
+
 			distance = HnswGetDistance(q->value, neighborVec, support);
-			
+
 			f = HnswGetSearchCandidate(w_node, pairingheap_first(W));
 			
 			if (distance < f->distance || alwaysAdd)
@@ -1038,10 +1103,13 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 				sc = palloc(sizeof(HnswSearchCandidate));
 				sc->element.relptr.relptr_off = neighborIdx + 1;
 				sc->distance = distance;
-				
+
 				pairingheap_add(C, &sc->c_node);
 				pairingheap_add(W, &sc->w_node);
 				result_updated = true;
+
+				/* Prefetch newly added candidate for faster access */
+				__builtin_prefetch(sc, 1, 0);
 				
 				if (neighborElem->heaptidsLength > 0)
 				{
@@ -1074,13 +1142,25 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 			steps_without_improvement++;
 	}
 	
-	/* Collect results from W */
+	/* Collect results from W with prefetching */
 	while (!pairingheap_is_empty(W))
 	{
 		HnswSearchCandidate *sc = HnswGetSearchCandidate(w_node, pairingheap_remove_first(W));
 		int elemIdx = sc->element.relptr.relptr_off - 1;
 		HnswShmElement *elem = HnswShmGetElement(graph, elemIdx);
-		
+
+		/* Prefetch next element from W while processing current one */
+		if (!pairingheap_is_empty(W))
+		{
+			HnswSearchCandidate *nextSc = HnswGetSearchCandidate(w_node, pairingheap_first(W));
+			int nextElemIdx = nextSc->element.relptr.relptr_off - 1;
+			HnswShmElement *nextElem = HnswShmGetElement(graph, nextElemIdx);
+			if (nextElem)
+			{
+				__builtin_prefetch(nextElem, 0, 1);
+			}
+		}
+
 		/* Convert to disk-based element for result processing */
 		if (elem && elem->heaptidsLength > 0)
 		{
@@ -1089,7 +1169,7 @@ HnswShmSearchLayer(HnswShmGraph *graph, HnswQuery *q,
 			result->distance = sc->distance;
 			/* Store block/offset for result retrieval */
 			result->element.relptr.relptr_off = elemIdx + 1;
-			
+
 			w = lappend(w, result);
 		}
 	}
