@@ -648,7 +648,6 @@ L2SquaredDistanceSQ8ToHalfVector(VectorSQ8 * a, HalfVector * b)
 	/* VNNI path: quantize HalfVector and use optimized VNNI distance */
 	if (dim >= MIN_DIM_FOR_VNNI && physical_dim <= MAX_PHYSICAL_DIM)
 	{
-		VectorSQ8_Query query_vec;
 		float		min_b, max_b, diff_b, scale_b;
 		int64_t		sum_q_b = 0;
 		int64_t		sum_q_b_sq = 0;
