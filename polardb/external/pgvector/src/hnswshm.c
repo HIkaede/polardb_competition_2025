@@ -265,8 +265,8 @@ HnswShmEstimateSize(Relation index)
 	neighborsSize = (sizeof(HnswShmNeighbors) + sizeof(uint32) * m * 2) * numElements * 2;
 	size += MAXALIGN(neighborsSize);
 	
-	/* Vectors: each vector is dimensions * sizeof(float) + header */
-	vectorSize = (VARHDRSZ + sizeof(float) * dimensions) * numElements;
+	/* Vectors: use SQ8 vector size (uint8 per dimension + header with min/scale/term_a/sum) */
+	vectorSize = VECTOR_SQ8_SIZE(dimensions) * numElements;
 	size += MAXALIGN(vectorSize);
 	
 	/* HeapTIDs */
